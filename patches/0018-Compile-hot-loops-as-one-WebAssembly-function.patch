@@ -1,0 +1,1332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 19:02:15 +0100
+Subject: [PATCH] Compile hot loops as one WebAssembly function
+
+Each block was a function of its own, and stored and loaded its registers at
+every jump. When a loop has run 100,000 times, compile the blocks it reaches as
+one function, called functions included, and keep the registers in locals. All
+checks between blocks stay, so events happen at the same instruction.
+---
+ Core/MIPS/IR/IRWasmJit.cpp | 930 +++++++++++++++++++++++++++++++------
+ Core/MIPS/IR/IRWasmJit.h   |  25 +
+ 2 files changed, 804 insertions(+), 151 deletions(-)
+
+diff --git a/Core/MIPS/IR/IRWasmJit.cpp b/Core/MIPS/IR/IRWasmJit.cpp
+index c6ab5ac1aa3e86d5858b7e50328ef4214eb22071..345b052109ab752593efc71e0b0a585913c1823b 100644
+--- a/Core/MIPS/IR/IRWasmJit.cpp
++++ b/Core/MIPS/IR/IRWasmJit.cpp
+@@ -17,6 +17,7 @@
+ #if PPSSPP_PLATFORM(EMSCRIPTEN)
+ 
+ #include <algorithm>
++#include <bitset>
+ #include <cstddef>
+ #include <cstdlib>
+ #include <cstring>
+@@ -58,20 +59,29 @@ namespace MIPSComp {
+ 
+ WasmJitStats g_wasmJitStats;
+ int IRWasmJit::threshold = 40;
++int IRWasmJit::regionThreshold = 100000;
+ 
+ typedef u32 (*BlockFunc)(MIPSState *mips);
+ 
+ // Takes the place of an IRInst, just before the block's first one.
+ struct BlockHeader {
+-	u16 unused;
+-	u16 runs;  // In the interpreter, up to the threshold
++	u32 runs;  // In the interpreter up to the threshold, then in the block's own function
+ 	u32 slot;  // The compiled function in the table, or 0
+ };
+ static_assert(sizeof(BlockHeader) == sizeof(IRInst));
+ 
+-static constexpr u16 NEVER_COMPILE = 0xFFFF;
++static constexpr u32 NEVER_COMPILE = 0x80000000;  // Or more
+ static constexpr size_t MAX_BATCH = 64;
+ static constexpr int MAX_SLICES_WAITING = 100;
++static constexpr int REGION_PAUSE = 10;  // Times as long as the last one took to compile
++// V8 compiles a function with its optimizing compiler, in the background, when about this many bytes of its first
++// version have run. It can't be asked to do it earlier.
++static constexpr int V8_TIERING_BUDGET = 13000000;
++
++static constexpr size_t MAX_REGION_BLOCKS = 64;
++static constexpr int MAX_REGION_INSTS = 1500;
++static constexpr int FRACTION = 8;  // A block that runs this much less often than the first one stays out
++static constexpr int MAX_INLINED_INSTS = 100;
+ 
+ // Called from compiled code.
+ 
+@@ -128,13 +138,46 @@ static u32 Mirrored16(u32 address) {
+ 	return Memory::DepthMirrored16(address);
+ }
+ 
++struct WasmJitBytes : std::vector<u8> {
++	void Unsigned(u32 value) {
++		while (value >= 0x80) {
++			push_back((u8)(value | 0x80));
++			value >>= 7;
++		}
++		push_back((u8)value);
++	}
++	void Signed(s32 value) {
++		while (value < -0x40 || value >= 0x40) {
++			push_back((u8)(value | 0x80));
++			value >>= 7;
++		}
++		push_back((u8)(value & 0x7F));
++	}
++	void Word(u32 value) {
++		for (int i = 0; i < 4; i++)
++			push_back((u8)(value >> (i * 8)));
++	}
++	void Append(const std::vector<u8> &other) { insert(end(), other.begin(), other.end()); }
++	void Section(u8 id, const std::vector<u8> &content) {
++		push_back(id);
++		Unsigned((u32)content.size());
++		Append(content);
++	}
++};
++
++struct WasmJitSpace {
++	u32 base;
++	u32 shadow;
++	u32 arena;
++};
++
+ namespace {
+ 
+ enum Type : u8 { I32 = 0x7F, I64 = 0x7E, F32 = 0x7D, V128 = 0x7B };
+ 
+ enum Op : u8 {
+-	UNREACHABLE = 0x00, IF = 0x04, ELSE = 0x05, END = 0x0B, RETURN = 0x0F, CALL_INDIRECT = 0x11, RETURN_CALL = 0x12,
+-	RETURN_CALL_INDIRECT = 0x13, SELECT = 0x1B, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22,
++	UNREACHABLE = 0x00, BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, END = 0x0B, BR = 0x0C, BR_IF = 0x0D, RETURN = 0x0F, CALL_INDIRECT = 0x11, RETURN_CALL = 0x12,
++	RETURN_CALL_INDIRECT = 0x13, DROP = 0x1A, SELECT = 0x1B, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22,
+ 	I32_LOAD = 0x28, F32_LOAD = 0x2A, I32_LOAD8_S = 0x2C, I32_LOAD8_U = 0x2D, I32_LOAD16_S = 0x2E, I32_LOAD16_U = 0x2F,
+ 	I32_STORE = 0x36, F32_STORE = 0x38, I32_STORE8 = 0x3A, I32_STORE16 = 0x3B, I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43,
+ 	I32_EQZ = 0x45, I32_EQ = 0x46, I32_NE = 0x47, I32_LT_S = 0x48, I32_LT_U = 0x49, I32_GT_S = 0x4A, I32_LE_S = 0x4C,
+@@ -169,36 +212,10 @@ const u8 signatures[] = {
+ 	FUNC, 6, V128, V128, V128, V128, V128, I32, 1, V128,
+ };
+ 
+-struct Bytes : std::vector<u8> {
+-	void Unsigned(u32 value) {
+-		while (value >= 0x80) {
+-			push_back((u8)(value | 0x80));
+-			value >>= 7;
+-		}
+-		push_back((u8)value);
+-	}
+-	void Signed(s32 value) {
+-		while (value < -0x40 || value >= 0x40) {
+-			push_back((u8)(value | 0x80));
+-			value >>= 7;
+-		}
+-		push_back((u8)(value & 0x7F));
+-	}
+-	void Word(u32 value) {
+-		for (int i = 0; i < 4; i++)
+-			push_back((u8)(value >> (i * 8)));
+-	}
+-	void Append(const std::vector<u8> &other) { insert(end(), other.begin(), other.end()); }
+-	void Section(u8 id, const std::vector<u8> &content) {
+-		push_back(id);
+-		Unsigned((u32)content.size());
+-		Append(content);
+-	}
+-};
+-
+ // MIPSState as 32-bit words, which is how IR numbers the integer registers. The float registers start at FLOATS.
+ constexpr u32 WORDS = 256;
+ constexpr u32 FLOATS = offsetof(MIPSState, f) / 4;
++constexpr u32 FLOAT_COUNT = 32 + 128;  // The FPU's and the VFPU's. Other integers come after them.
+ constexpr u32 PC = offsetof(MIPSState, pc) / 4;
+ constexpr u32 LO = IRREG_LO;
+ constexpr u32 HI = IRREG_HI;
+@@ -210,39 +227,221 @@ constexpr u32 DOWNCOUNT = offsetof(MIPSState, downcount) / 4;
+ static_assert(offsetof(MIPSState, r) == 0 && LO == offsetof(MIPSState, lo) / 4 && HI == offsetof(MIPSState, hi) / 4);
+ static_assert(FCR31 == offsetof(MIPSState, fcr31) / 4 && FPCOND == offsetof(MIPSState, fpcond) / 4);
+ static_assert(LLBIT == offsetof(MIPSState, llBit) / 4 && DOWNCOUNT < WORDS);
++static_assert(FLOATS + FLOAT_COUNT == offsetof(MIPSState, t) / 4);
+ static_assert(CC == offsetof(MIPSState, vfpuCtrl) / 4 + VFPU_CTRL_CC);
+ 
+ // Where a block's exit goes.
+ struct Target {
+-	u32 offset;    // The arena offset it had, or 0 if it isn't compiled
+-	int function;  // In this module, or -1
++	u32 offset;  // The arena offset it had, or 0 if it isn't compiled
+ 	u32 slot;
++	u32 function;  // In this module, or 0. Only if no region can take its place.
+ };
+ 
+-struct Space {
+-	u32 base;
+-	u32 shadow;
+-	u32 arena;
++typedef std::bitset<WORDS> Words;
++
++// Blocks that are compiled into one function, which starts at the first of them.
++struct Region {
++	struct Edge {
++		int to;
++		Words written;  // Since the block's start, or since the registers were last stored
++		bool stored;
++	};
++	struct Node {
++		u32 pc;
++		u32 offset;
++		const IRInst *insts;
++		int count;
++		bool returns = false;      // Ends with jr ra
++		std::vector<int> targets;
++		// The control flow
++		int order = -1;            // In reverse postorder. -1 if nothing leads here.
++		int dominator = 0;
++		bool loop = false;
++		std::vector<int> children;  // In the dominator tree, in order
++		// The registers
++		std::vector<Edge> edges;
++		Words exposed;             // Read before they are written
++		Words needed;              // In locals when the block starts
++		Words dirty;               // And maybe not stored yet
++		bool needsPC = false;
++	};
++	std::vector<Node> nodes;
++	std::vector<int> returnPoints;  // Where calls inside the region return to
++	std::bitset<FLOAT_COUNT / 4> vectors;  // The groups of four floats that are used as one
++
++	bool Dominates(int a, int b) const {
++		while (nodes[b].order > nodes[a].order)
++			b = nodes[b].dominator;
++		return a == b;
++	}
++	// Where a jump goes within the region, or -1. A loop with two entrances has a jump that can't be expressed.
++	int Find(int from, u32 pc) const {
++		for (int to : nodes[from].targets) {
++			if (nodes[to].pc == pc)
++				return nodes[to].order > nodes[from].order || Dominates(to, from) ? to : -1;
++		}
++		return -1;
++	}
++
++	void Order() {
++		std::vector<int> postorder;
++		std::vector<bool> seen(nodes.size());
++		std::function<void(int)> visit = [&](int node) {
++			seen[node] = true;
++			for (int to : nodes[node].targets) {
++				if (!seen[to])
++					visit(to);
++			}
++			postorder.push_back(node);
++		};
++		visit(0);
++		const std::vector<int> order(postorder.rbegin(), postorder.rend());
++		for (size_t i = 0; i < order.size(); i++)
++			nodes[order[i]].order = (int)i;
++		// Cooper, Harvey and Kennedy's way to find the dominators
++		std::vector<bool> known(nodes.size());
++		known[0] = true;
++		for (bool changed = true; changed; ) {
++			changed = false;
++			for (int from : order) {
++				if (!known[from])
++					continue;
++				for (int to : nodes[from].targets) {
++					if (to == 0)
++						continue;
++					int a = from, b = known[to] ? nodes[to].dominator : from;
++					while (a != b) {
++						if (nodes[a].order > nodes[b].order)
++							a = nodes[a].dominator;
++						else
++							b = nodes[b].dominator;
++					}
++					if (!known[to] || nodes[to].dominator != a) {
++						known[to] = changed = true;
++						nodes[to].dominator = a;
++					}
++				}
++			}
++		}
++		for (int node : order) {
++			if (node != 0)
++				nodes[nodes[node].dominator].children.push_back(node);
++			for (int to : nodes[node].targets) {
++				if (nodes[to].order <= nodes[node].order && Dominates(to, node))
++					nodes[to].loop = true;
++			}
++		}
++	}
++
++	// A group that's a vector somewhere is one whenever a block starts.
++	Words Grouped(Words words) const {
++		for (size_t i = 0; i < vectors.size(); i++) {
++			const Words group = Words(0xF) << (FLOATS + i * 4);
++			if (vectors[i] && (words & group).any())
++				words |= group;
++		}
++		return words;
++	}
++	void PlaceRegisters() {
++		for (bool changed = true; changed; ) {
++			changed = false;
++			for (Node &node : nodes) {
++				Words needed = node.needed | node.exposed;
++				for (const Edge &edge : node.edges) {
++					Node &to = nodes[edge.to];
++					const Words dirty = to.dirty | Grouped(edge.stored ? edge.written : edge.written | node.dirty);
++					if (!edge.stored)
++						needed |= to.needed & ~edge.written;
++					changed |= dirty != to.dirty;
++					to.dirty = dirty;
++				}
++				changed |= needed != node.needed;
++				node.needed = needed;
++			}
++		}
++		for (Node &node : nodes)
++			node.needed = Grouped(node.needed) | node.dirty | (Words(1) << DOWNCOUNT);
++	}
+ };
+ 
+-// Translates one block. Registers live in locals between the instructions, and go to the MIPSState before
+-// every exit and every call that may look at them.
++// Translates a block, or a region. Registers live in locals between the instructions, and go to the MIPSState
++// before every exit and every call that may look at them.
+ class BlockCompiler {
+ public:
+ 	template <class Resolve>
+-	BlockCompiler(const Space &space, Resolve resolve) : space_(space), resolve_(resolve) {}
++	BlockCompiler(const WasmJitSpace &space, Resolve resolve) : space_(space), resolve_(resolve) {}
++
++	// Makes the block count its runs down, and calls `reached` at 0.
++	void CountRuns(const BlockHeader *header, void (*reached)(MIPSState *, const IRInst *), void *jit, u32 offset) {
++		const int runs = Scratch(I32);
++		Const((u32)(uintptr_t)&header->runs);
++		Const((u32)(uintptr_t)&header->runs);
++		Memory(I32_LOAD, 0);
++		Const(1);
++		Emit(I32_SUB);
++		Tee(runs);
++		Memory(I32_STORE, 0);
++		Get(runs);
++		Emit(I32_EQZ);
++		If();
++		Const((u32)(uintptr_t)jit);
++		Const(offset);
++		Call(reached, SIG_RUN_ONE);
++		Emit(END);
++	}
++
++	// Finds out how each block uses the registers, by translating it on its own.
++	bool Analyse(Region *region) {
++		region_ = region;
++		analysing_ = true;
++		for (size_t i = 0; i < region->nodes.size(); i++) {
++			if (region->nodes[i].order < 0)
++				continue;
++			Forget();
++			if (!Block((int)i))
++				return false;
++			region->nodes[i].needsPC = stored_;
++		}
++		region->PlaceRegisters();
++		return true;
++	}
++
++	// After another BlockCompiler has analysed it.
++	bool Compile(Region *region, WasmJitBytes *out) {
++		region_ = region;
++		Forget();
++		Prepare(0);
++		if (!Tree(0))
++			return false;
++		Finish(out);
++		return true;
++	}
+ 
+ 	// Appends the function to the code section. False if the block has to stay in the interpreter.
+-	bool Compile(const IRInst *insts, int count, Bytes *out) {
++	bool Compile(const IRInst *insts, int count, WasmJitBytes *out) {
+ 		for (int i = 0; i < count && !ended_; i++) {
+ 			if (!Instruction(insts + i))
+ 				return false;
+ 		}
+ 		if (!ended_)
+ 			return false;
++		Finish(out);
++		return true;
++	}
++
++private:
++	struct Cached {
++		int local = 0;  // 0 is the parameter, so never a register.
++		bool valid = false;
++		bool dirty = false;
++	};
++
++	void Finish(WasmJitBytes *out) {
+ 		Emit(UNREACHABLE);
+ 		Emit(END);
+-		Bytes locals;
++		if (region_)
++			AddEmptyMode();
++		WasmJitBytes locals;
+ 		locals.Unsigned((u32)localTypes_.size());
+ 		for (u8 type : localTypes_) {
+ 			locals.push_back(1);
+@@ -251,15 +450,177 @@ class BlockCompiler {
+ 		out->Unsigned((u32)(locals.size() + code_.size()));
+ 		out->Append(locals);
+ 		out->Append(code_);
++	}
++
++	// The body goes into a loop that only runs without a MIPSState, and then does nothing but repeat: see Warm.
++	void AddEmptyMode() {
++		const int count = NewLocal(I32);
++		Get(count);
++		Const(1);
++		Emit(I32_ADD);
++		Tee(count);
++		Const(std::min((int)(V8_TIERING_BUDGET / (code_.size() * 2)) + 100, 40000));
++		Emit(I32_LT_S);
++		Emit(BR_IF);
++		code_.push_back(0);
++		Emit(END);
++		Const(0);
++		Emit(END);
++		static const u8 start[] = { LOOP, VOID, BLOCK, VOID, LOCAL_GET, 0, I32_EQZ, BR_IF, 0 };
++		code_.insert(code_.begin(), std::begin(start), std::end(start));
++	}
++
++	// Emits a block and everything it dominates. Each block that follows another one gets a label at its start, for
++	// jumps from before, and one more if it's a loop, for jumps back.
++	bool Tree(int index) {
++		const Region::Node &node = region_->nodes[index];
++		if (node.loop) {
++			Emit(LOOP);
++			Emit(VOID);
++			labels_.push_back(index);
++		}
++		for (auto child = node.children.rbegin(); child != node.children.rend(); ++child) {
++			Emit(BLOCK);
++			Emit(VOID);
++			labels_.push_back(*child);
++		}
++		Enter(node);
++		// The check that an exit makes, but once for all jumps to here.
++		if (index != 0 || node.loop) {
++			MayGoOn(node.pc, node.offset);
++			Emit(I32_EQZ);
++			If();
++			Store(false);
++			Get(0);
++			Const(node.pc);
++			Emit(RETURN_CALL);
++			code_.Unsigned(0);
++			Emit(END);
++		}
++		if (!Block(index))
++			return false;
++		for (int child : node.children) {
++			Emit(END);
++			labels_.pop_back();
++			if (!Tree(child))
++				return false;
++		}
++		if (node.loop) {
++			Emit(END);
++			labels_.pop_back();
++		}
+ 		return true;
+ 	}
++	bool Block(int index) {
++		node_ = index;
++		ended_ = stored_ = false;
++		const Region::Node &node = region_->nodes[index];
++		if (node.needsPC) {
++			Get(0);
++			Const(node.pc);
++			Memory(I32_STORE, PC * 4);
++		}
++		for (int i = 0; i < node.count && !ended_; i++) {
++			if (!Instruction(node.insts + i))
++				return false;
++		}
++		return ended_;
++	}
++	// What's known where a block of the region starts.
++	void Enter(const Region::Node &node) {
++		Forget();
++		auto set = [&](Cached &reg, u32 word) {
++			reg.valid = node.needed[word];
++			reg.dirty = node.dirty[word];
++			if (reg.valid && !reg.local)
++				unsupported_ = true;
++		};
++		for (u32 word = 1; word < WORDS; word++) {
++			if (!IsFloat(word))
++				set(words_[word], word);
++		}
++		for (u32 f = 0; f < FLOAT_COUNT; f++) {
++			if (!region_->vectors[f / 4])
++				set(floats_[f], FLOATS + f);
++			else if (f % 4 == 0)
++				set(vectors_[f / 4], FLOATS + f);
++		}
++	}
++	// Brings the registers into the form that a block of the region expects.
++	void Prepare(int index) {
++		const Region::Node &node = region_->nodes[index];
++		if ((Dirty() & ~node.dirty).any())
++			unsupported_ = true;
++		for (u32 word = 1; word < WORDS; word++) {
++			if (!node.needed[word])
++				continue;
++			const u32 f = word - FLOATS;
++			if (!IsFloat(word)) {
++				if (words_[word].valid)
++					continue;
++				GetR(word);
++			} else if (region_->vectors[f / 4]) {
++				if (f % 4 || vectors_[f / 4].valid)
++					continue;
++				GetV(f);
++			} else {
++				if (floats_[f].valid)
++					continue;
++				GetF(f);
++			}
++			Emit(DROP);
++		}
++	}
++	// The registers that differ from the MIPSState, except those that no other block looks at.
++	Words Dirty() const {
++		Words words;
++		for (u32 word = 1; word < WORDS; word++)
++			words[word] = words_[word].dirty && word != PC && !IsTemporary(word);
++		for (u32 f = 0; f < FLOAT_COUNT; f++)
++			words[FLOATS + f] = floats_[f].dirty || vectors_[f / 4].dirty;
++		return words;
++	}
++	void JumpTo(int index) {
++		if (analysing_) {
++			region_->nodes[node_].edges.push_back({ index, Dirty(), stored_ });
++			return;
++		}
++		Prepare(index);
++		for (size_t i = labels_.size(); i-- > 0; ) {
++			if (labels_[i] == index) {
++				Emit(BR);
++				code_.Unsigned((u32)(labels_.size() - 1 - i) + ifs_);
++				return;
++			}
++		}
++		unsupported_ = true;
++	}
++	void Expose(u32 word, u32 count = 1) {
++		for (u32 i = word; analysing_ && !stored_ && i < word + count; i++)
++			region_->nodes[node_].exposed[i] = !IsTemporary(i) && i != PC;
++	}
+ 
+-private:
+-	struct Cached {
+-		int local = 0;  // 0 is the parameter, so never a register.
+-		bool valid = false;
+-		bool dirty = false;
++	// What's known about the registers, to go back to after a conditional exit.
++	struct Known {
++		std::bitset<WORDS> valid, dirty, floatsValid, floatsDirty, vectorsValid, vectorsDirty;
+ 	};
++	template <class F>
++	void ForEachKnown(Known &known, F f) {
++		for (u32 i = 0; i < WORDS; i++)
++			f(words_[i], known.valid[i], known.dirty[i]);
++		for (u32 i = 0; i < WORDS - FLOATS; i++)
++			f(floats_[i], known.floatsValid[i], known.floatsDirty[i]);
++		for (u32 i = 0; i < (WORDS - FLOATS) / 4; i++)
++			f(vectors_[i], known.vectorsValid[i], known.vectorsDirty[i]);
++	}
++	Known Remember() {
++		Known known;
++		ForEachKnown(known, [](Cached &reg, auto valid, auto dirty) { valid = reg.valid; dirty = reg.dirty; });
++		return known;
++	}
++	void Restore(Known &known) {
++		ForEachKnown(known, [](Cached &reg, auto valid, auto dirty) { reg.valid = valid; reg.dirty = dirty; });
++	}
+ 
+ 	void Emit(u8 op) { code_.push_back(op); }
+ 	void Simd(u32 op) { Emit(SIMD); code_.Unsigned(op); }
+@@ -302,6 +663,7 @@ class BlockCompiler {
+ 		return local;
+ 	}
+ 
++	static bool IsFloat(u32 word) { return word - FLOATS < FLOAT_COUNT; }
+ 	static bool IsTemporary(u32 word) {
+ 		// IR temporaries never live beyond their block.
+ 		return (word >= IRTEMP_0 && word < IRREG_VFPU_CTRL_BASE) || (word >= 224 && word < 240);
+@@ -321,6 +683,7 @@ class BlockCompiler {
+ 		}
+ 		if (!reg.local)
+ 			reg.local = NewLocal(I32);
++		Expose(word);
+ 		Get(0);
+ 		Memory(I32_LOAD, word * 4);
+ 		Tee(reg.local);
+@@ -350,6 +713,7 @@ class BlockCompiler {
+ 			Get(vec.local);
+ 			Extract(f % 4);
+ 		} else {
++			Expose(FLOATS + f);
+ 			Get(0);
+ 			Memory(F32_LOAD, (FLOATS + f) * 4);
+ 		}
+@@ -381,6 +745,10 @@ class BlockCompiler {
+ 		Emit(F32_REINTERPRET_I32);
+ 		SetF(f);
+ 	}
++	void NoteVector(u32 f) {
++		if (analysing_ && !IsTemporary(FLOATS + f))
++			region_->vectors[f / 4] = true;
++	}
+ 	void GetV(u32 f) {
+ 		if (f % 4) {
+ 			unsupported_ = true;
+@@ -390,6 +758,8 @@ class BlockCompiler {
+ 		if (!vec.valid) {
+ 			if (!vec.local)
+ 				vec.local = NewLocal(V128);
++			NoteVector(f);
++			Expose(FLOATS + f, 4);
+ 			Get(0);
+ 			MemoryV(V_LOAD, (FLOATS + f) * 4);
+ 			for (int i = 0; i < 4; i++) {
+@@ -414,6 +784,7 @@ class BlockCompiler {
+ 		Cached &vec = vectors_[f / 4];
+ 		if (!vec.local)
+ 			vec.local = NewLocal(V128);
++		NoteVector(f);
+ 		Set(vec.local);
+ 		vec.valid = vec.dirty = true;
+ 		for (int i = 0; i < 4; i++)
+@@ -453,6 +824,7 @@ class BlockCompiler {
+ 
+ 	void Interpret(const IRInst *inst) {
+ 		Store(true);
++		stored_ = true;
+ 		Get(0);
+ 		Const((u32)(uintptr_t)inst);
+ 		Call(&RunOne, SIG_RUN_ONE);
+@@ -471,21 +843,13 @@ class BlockCompiler {
+ 				code_.Unsigned(0);
+ 				return;
+ 			}
+-			GetR(DOWNCOUNT);
+-			Const(0);
+-			Emit(I32_GE_S);
+-			// The block there may have been invalidated since. Offsets aren't used again until the cache is cleared.
+-			Const(space_.shadow + (pc & Memory::BLOCK_SHADOW_ENTRY_MASK));
+-			Memory(I32_LOAD, 0);
+-			Const(target.offset);
+-			Emit(I32_EQ);
+-			Emit(I32_AND);
++			MayGoOn(pc, target.offset);
+ 			If();
+ 			Get(0);
+ 			Const(pc);
+ 			Memory(I32_STORE, PC * 4);
+ 			Get(0);
+-			if (target.function >= 0) {
++			if (target.function) {
+ 				Emit(RETURN_CALL);
+ 				code_.Unsigned(target.function);
+ 			} else {
+@@ -499,16 +863,60 @@ class BlockCompiler {
+ 		Const(pc);
+ 		Emit(RETURN);
+ 	}
++	// Pushes whether the block at pc can run now.
++	void MayGoOn(u32 pc, u32 offset) {
++		GetR(DOWNCOUNT);
++		Const(0);
++		Emit(I32_GE_S);
++		// The block there may have been invalidated since. Offsets aren't used again until the cache is cleared.
++		Const(space_.shadow + (pc & Memory::BLOCK_SHADOW_ENTRY_MASK));
++		Memory(I32_LOAD, 0);
++		Const(offset);
++		Emit(I32_EQ);
++		Emit(I32_AND);
++	}
++	// Stores the registers if necessary, and goes to the block at pc.
++	void Leave(u32 pc) {
++		const int to = region_ ? region_->Find(node_, pc) : -1;
++		if (to < 0) {
++			Store(false);
++			Exit(pc);
++			return;
++		}
++		JumpTo(to);
++	}
+ 	// With the condition on the stack.
+ 	void ExitIf(u32 pc) {
+ 		If();
+-		// In case the exit loads it, which it must not do just inside the condition.
+-		const Cached downcount = words_[DOWNCOUNT];
+-		Store(false);
+-		Exit(pc);
+-		words_[DOWNCOUNT].valid = downcount.valid;
++		ifs_++;
++		// What the exit loads isn't there without it.
++		Known known = Remember();
++		Leave(pc);
++		Restore(known);
++		ifs_--;
+ 		Emit(END);
+ 	}
++	// If a register holds an address that a call in the region returns to, goes on there.
++	void ReturnWithin(u32 word) {
++		if (!region_ || !region_->nodes[node_].returns)
++			return;
++		LoadDowncount();
++		for (int point : region_->returnPoints) {
++			const Region::Node &node = region_->nodes[point];
++			if (region_->Find(node_, node.pc) < 0)
++				continue;
++			GetR(word);
++			Const(node.pc);
++			Emit(I32_EQ);
++			If();
++			ifs_++;
++			Known known = Remember();
++			JumpTo(point);
++			Restore(known);
++			ifs_--;
++			Emit(END);
++		}
++	}
+ 	void ExitTo(u32 word) {
+ 		// Loaded before storing, but nothing is stored to it in between.
+ 		GetR(word);
+@@ -1264,11 +1672,10 @@ class BlockCompiler {
+ 
+ 		case IROp::ExitToConst:
+ 			LoadDowncount();
+-			Store(false);
+-			Exit(inst->constant);
++			Leave(inst->constant);
+ 			ended_ = true;
+ 			break;
+-		case IROp::ExitToReg: ExitTo(inst->src1); ended_ = true; break;
++		case IROp::ExitToReg: ReturnWithin(inst->src1); ExitTo(inst->src1); ended_ = true; break;
+ 		case IROp::ExitToPC: ExitTo(PC); ended_ = true; break;
+ 		case IROp::OptExitToConstIfEqElse:
+ 		case IROp::OptExitToConstIfNeqElse:
+@@ -1279,8 +1686,7 @@ class BlockCompiler {
+ 			LoadDowncount();
+ 			Condition(inst);
+ 			ExitIf(inst->constant);
+-			Store(false);
+-			Exit(inst[1].constant);
++			Leave(inst[1].constant);
+ 			ended_ = true;
+ 			break;
+ 		case IROp::ExitToConstIfEq:
+@@ -1306,6 +1712,7 @@ class BlockCompiler {
+ 		case IROp::ExitToConstIfFpTrue:
+ 		case IROp::ExitToConstIfFpFalse:
+ 			Store(true);
++			stored_ = true;
+ 			Get(0);
+ 			Const((u32)(uintptr_t)inst);
+ 			Call(&RunRest, SIG_DISPATCH);
+@@ -1351,9 +1758,9 @@ class BlockCompiler {
+ 		}
+ 	}
+ 
+-	const Space space_;
++	const WasmJitSpace space_;
+ 	std::function<Target(u32)> resolve_;
+-	Bytes code_;
++	WasmJitBytes code_;
+ 	std::vector<u8> localTypes_;
+ 	Cached words_[WORDS];
+ 	Cached floats_[WORDS - FLOATS];
+@@ -1361,12 +1768,18 @@ class BlockCompiler {
+ 	int scratch_[4][4]{};
+ 	bool unsupported_ = false;
+ 	bool ended_ = false;
++	bool stored_ = false;  // All registers, for a call that may have changed them
++	Region *region_ = nullptr;
++	bool analysing_ = false;
++	int node_ = 0;
++	int ifs_ = 0;  // Open around the current instruction
++	std::vector<int> labels_;
+ };
+ 
+ // Function 0 of every module, (mips, pc) -> pc: goes on to the block at an address, like IR_EXIT in the
+ // interpreter. Returns the address if the block isn't compiled or downcount ran out.
+-Bytes DispatchFunction(const Space &space) {
+-	Bytes code;
++WasmJitBytes DispatchFunction(const WasmJitSpace &space) {
++	WasmJitBytes code;
+ 	auto get = [&](int local) { code.push_back(LOCAL_GET); code.Unsigned(local); };
+ 	auto constant = [&](u32 value) { code.push_back(I32_CONST); code.Signed((s32)value); };
+ 	auto memory = [&](u8 op, u32 offset) { code.push_back(op); code.push_back(0); code.Unsigned(offset); };
+@@ -1405,7 +1818,7 @@ Bytes DispatchFunction(const Space &space) {
+ 	get(0);
+ 	get(2);
+ 	code.insert(code.end(), { RETURN_CALL_INDIRECT, SIG_BLOCK, 0, END });
+-	Bytes function;
++	WasmJitBytes function;
+ 	function.Unsigned((u32)code.size());
+ 	function.Append(code);
+ 	return function;
+@@ -1413,17 +1826,23 @@ Bytes DispatchFunction(const Space &space) {
+ 
+ }  // namespace
+ 
++static BlockHeader *HeaderAt(std::vector<IRInst> &arena, u32 offset) {
++	return (BlockHeader *)&arena[offset - 1];
++}
++
+ IRWasmJit::IRWasmJit(MIPSState *mipsState) : IRInterpreterJit(mipsState) {
+ 	// Compiled code has the arena's address in it, so it must never move. Unused pages cost nothing.
+ 	arena_.reserve(MAX_ARENA_SIZE + 65536);
+ 	if (const char *value = getenv("PPSSPP_WASMJIT_THRESHOLD"))
+ 		threshold = atoi(value);
++	if (const char *value = getenv("PPSSPP_WASMJIT_REGION_THRESHOLD"))
++		regionThreshold = atoi(value);
+ }
+ 
+ IRWasmJit::~IRWasmJit() {
+ 	// The slots stay in the table, for the next one to find. There's rarely a next one.
+-	INFO_LOG(Log::JIT, "IRWasmJit: %d blocks in %d modules, %d rejected, %.1f ms", g_wasmJitStats.blocks, g_wasmJitStats.modules,
+-		g_wasmJitStats.rejected, g_wasmJitStats.ms);
++	INFO_LOG(Log::JIT, "IRWasmJit: %d blocks and %d regions in %d modules, %d rejected, %.1f ms", g_wasmJitStats.blocks,
++		g_wasmJitStats.regions, g_wasmJitStats.modules, g_wasmJitStats.rejected, g_wasmJitStats.ms);
+ }
+ 
+ void IRWasmJit::ClearCache() {
+@@ -1431,10 +1850,64 @@ void IRWasmJit::ClearCache() {
+ 	IRJit::ClearCache();
+ 	arena_.clear();
+ 	waiting_.clear();
++	hot_.clear();
++	regions_.clear();
++	starts_.clear();
+ 	freeSlots_.insert(freeSlots_.end(), usedSlots_.begin(), usedSlots_.end());
+ 	usedSlots_.clear();
+ }
+ 
++// Calls `exit` with each address a block may go on to, and the one a call there returns to, or 0. Returns whether
++// the block ends with a return.
++template <class F>
++static bool ForEachExit(const IRInst *insts, int count, F exit) {
++	u32 returnTo = 0;
++	int copy = MIPS_REG_RA;
++	for (int i = 0; i < count; i++) {
++		const IRInst &inst = insts[i];
++		switch (inst.op) {
++		case IROp::SetConst:
++			if (inst.dest == MIPS_REG_RA)
++				returnTo = inst.constant;
++			break;
++		case IROp::Mov:
++		case IROp::AndConst:
++			if (inst.src1 == MIPS_REG_RA)
++				copy = inst.dest;
++			break;
++		case IROp::ExitToConst:
++			exit(inst.constant, returnTo);
++			return false;
++		case IROp::OptExitToConstIfEqElse:
++		case IROp::OptExitToConstIfNeqElse:
++		case IROp::OptExitToConstIfGtZElse:
++		case IROp::OptExitToConstIfGeZElse:
++		case IROp::OptExitToConstIfLtZElse:
++		case IROp::OptExitToConstIfLeZElse:
++			exit(inst.constant, returnTo);
++			exit(insts[i + 1].constant, returnTo);
++			return false;
++		case IROp::ExitToConstIfEq:
++		case IROp::ExitToConstIfNeq:
++		case IROp::ExitToConstIfGtZ:
++		case IROp::ExitToConstIfGeZ:
++		case IROp::ExitToConstIfLtZ:
++		case IROp::ExitToConstIfLeZ:
++			exit(inst.constant, returnTo);
++			break;
++		case IROp::ExitToReg:
++			if (returnTo)
++				exit(0, returnTo);
++			return inst.src1 == MIPS_REG_RA || inst.src1 == copy;
++		case IROp::ExitToPC:
++			return false;
++		default:
++			break;
++		}
++	}
++	return false;
++}
++
+ IRJit::CompileResult IRWasmJit::CompileTargetBlock(int block_num, const std::vector<IRInst> &instructions) {
+ 	if (arena_.empty()) {
+ 		arena_.push_back(IRInst{ IROp::Bad });
+@@ -1444,13 +1917,16 @@ IRJit::CompileResult IRWasmJit::CompileTargetBlock(int block_num, const std::vec
+ 		return CompileResult::ARENA_FULL;
+ 	}
+ 	arena_.push_back(IRInst{});  // The BlockHeader
++	// Regions start at loops, and only the blocks there count their runs. Counting costs time where there is none:
++	// with counters in functions and return points too, God of War had more gaps in the sound while loading.
++	const u32 start = blocks_.GetBlock(block_num)->GetOriginalStart();
++	ForEachExit(instructions.data(), (int)instructions.size(), [&](u32 pc, u32 returnTo) {
++		if (pc && pc <= start && !returnTo)
++			starts_.insert(pc);
++	});
+ 	return IRInterpreterJit::CompileTargetBlock(block_num, instructions);
+ }
+ 
+-static BlockHeader *HeaderAt(std::vector<IRInst> &arena, u32 offset) {
+-	return (BlockHeader *)&arena[offset - 1];
+-}
+-
+ void IRWasmJit::InvalidateTargetBlock(int block_num) {
+ 	const int offset = blocks_.GetBlock(block_num)->GetEntry();
+ 	if (offset <= 0)
+@@ -1480,73 +1956,231 @@ int IRWasmJit::AllocateSlot() {
+ 	return slot;
+ }
+ 
++// Collects the blocks that are compiled already, so have run before, and can be reached from the first one.
++static Region FindRegion(u32 pc, u32 offset, std::vector<IRInst> &arena, const MIPSState *mips, const std::function<int(u32)> &instCount, const std::function<bool(u32)> &wanted) {
++	Region region;
++	std::unordered_map<u32, int> found;
++	int total = 0;
++	auto add = [&](u32 pc) {
++		if (auto known = found.find(pc); known != found.end())
++			return known->second;
++		if (!Memory::IsValid4AlignedAddress(pc))
++			return -1;
++		const u32 offset = *mips->space->GetBlockShadowEntry(pc);
++		if (offset <= Memory::BLOCK_SHADOW_HOOK_NO_JIT || !HeaderAt(arena, offset)->slot)
++			return -1;
++		if (!region.nodes.empty() && !wanted(offset))
++			return -1;
++		const int count = instCount(offset);
++		if (count <= 0 || (!region.nodes.empty() && (region.nodes.size() >= MAX_REGION_BLOCKS || total + count > MAX_REGION_INSTS)))
++			return -1;
++		total += count;
++		Region::Node node;
++		node.pc = pc;
++		node.offset = offset;
++		node.insts = &arena[offset];
++		node.count = count;
++		region.nodes.push_back(node);
++		return found[pc] = (int)region.nodes.size() - 1;
++	};
++	auto link = [](std::vector<int> &list, int node) {
++		if (node >= 0 && std::find(list.begin(), list.end(), node) == list.end())
++			list.push_back(node);
++	};
++	add(pc);
++	for (size_t i = 0; i < region.nodes.size(); i++) {
++		std::vector<int> targets;
++		region.nodes[i].returns = ForEachExit(region.nodes[i].insts, region.nodes[i].count, [&](u32 pc, u32 returnTo) {
++			const int to = pc ? add(pc) : -1;
++			link(targets, to);
++			if (to >= 0 && returnTo)
++				link(region.returnPoints, add(returnTo));
++		});
++		region.nodes[i].targets = targets;
++	}
++	for (Region::Node &node : region.nodes) {
++		if (node.returns) {
++			for (int point : region.returnPoints)
++				link(node.targets, point);
++		}
++	}
++	region.Order();
++	return region;
++}
++
++void IRWasmJit::CountReached(MIPSState *jit, const IRInst *offset) {
++	IRWasmJit *self = (IRWasmJit *)jit;
++	const u32 block = (u32)(uintptr_t)offset;
++	self->hot_.push_back(block);
++}
++
++// How often a block's own function has run, at least.
++int IRWasmJit::Runs(u32 offset) {
++	return regionThreshold - (int)HeaderAt(arena_, offset)->runs;
++}
++
++
++// Runs a function so often, doing nothing, that V8 optimizes it. That takes some microseconds.
++static void Warm(int slot) {
++	((BlockFunc)(uintptr_t)slot)(nullptr);
++}
++
+ void IRWasmJit::CompileWaiting() {
+ 	const double start = emscripten_get_now();
+-	slicesWaited_ = 0;
+-	const Space space{ (u32)(uintptr_t)mips_->space->base, (u32)(uintptr_t)mips_->space->blockShadow, (u32)(uintptr_t)arena_.data() };
+-
+ 	struct Item {
+ 		u32 offset;
+-		int count;
++		int slot;
+ 	};
+ 	std::vector<Item> items;
+-	std::unordered_map<u32, int> functions;
++	std::unordered_map<u32, int> numbers;
+ 	for (u32 offset : waiting_) {
+-		const int num = blocks_.FindByEntry(offset);
+-		if (!blocks_.IsValidBlock(num) || functions.count(offset))
++		if (!blocks_.IsValidBlock(blocks_.FindByEntry(offset)) || numbers.count(offset))
++			continue;
++		const int slot = AllocateSlot();
++		if (!slot)
+ 			continue;
+-		items.push_back({ offset, blocks_.GetBlock(num)->GetNumIRInstructions() });
+-		functions[offset] = (int)items.size();  // 0 is the dispatch function.
++		numbers[offset] = (int)items.size();
++		items.push_back({ offset, slot });
+ 	}
+ 	waiting_.clear();
++	if (items.empty())
++		return;
+ 
++	const WasmJitSpace space = GetSpace();
+ 	auto resolve = [&](u32 pc) {
+-		Target target{ 0, -1, 0 };
+ 		const u32 offset = *mips_->space->GetBlockShadowEntry(pc);
+ 		if (offset > Memory::BLOCK_SHADOW_HOOK_NO_JIT) {
+-			auto found = functions.find(offset);
+-			if (found != functions.end())
+-				target = { offset, found->second, 0 };
+-			else if (u32 slot = HeaderAt(arena_, offset)->slot)
+-				target = { offset, -1, slot };
++			auto found = numbers.find(offset);
++			if (found != numbers.end())
++				return Target{ offset, (u32)items[found->second].slot, starts_.count(pc) ? 0 : (u32)found->second + 1 };
++			if (const u32 slot = HeaderAt(arena_, offset)->slot)
++				return Target{ offset, slot, 0 };
+ 		}
+-		return target;
++		return Target{};
+ 	};
+ 
+-	// Functions refer to each other by number, so one that can't be compiled leaves a stub, which runs out into
+-	// the dispatcher. Its header has no slot, and nothing jumps to it again.
+-	Bytes code;
+-	code.Append(DispatchFunction(space));
+-	std::vector<int> slots;
++	std::vector<std::pair<int, WasmJitBytes>> functions;
++	int rejected = 0;
+ 	for (const Item &item : items) {
+-		Bytes function;
++		WasmJitBytes function;
+ 		BlockCompiler compiler(space, resolve);
+-		BlockHeader *header = HeaderAt(arena_, item.offset);
+-		int slot = 0;
+-		if (compiler.Compile(&arena_[item.offset], item.count, &function))
+-			slot = AllocateSlot();
+-		if (slot) {
+-			code.Append(function);
+-		} else {
+-			g_wasmJitStats.rejected++;
+-			// Interprets the block. The caller has set the PC.
+-			Bytes stub;
++		if (regionThreshold >= 0 && starts_.count(blocks_.GetBlock(blocks_.FindByEntry(item.offset))->GetOriginalStart()))
++			compiler.CountRuns(HeaderAt(arena_, item.offset), &CountReached, this, item.offset);
++		if (!compiler.Compile(&arena_[item.offset], blocks_.GetBlock(blocks_.FindByEntry(item.offset))->GetNumIRInstructions(), &function)) {
++			// Interprets the block, because others may already jump to it. The caller has set the PC.
++			rejected++;
++			WasmJitBytes stub;
+ 			stub.push_back(0);
+ 			stub.insert(stub.end(), { LOCAL_GET, 0, I32_CONST });
+ 			stub.Signed((s32)(uintptr_t)&arena_[item.offset]);
+ 			stub.push_back(I32_CONST);
+-			stub.Signed((s32)(uintptr_t)+[](MIPSState *mips, const IRInst *inst) { return IRInterpret(mips, inst); });
++			stub.Signed((s32)(uintptr_t)&RunRest);
+ 			stub.insert(stub.end(), { CALL_INDIRECT, SIG_DISPATCH, 0, END });
+-			code.Unsigned((u32)stub.size());
+-			code.Append(stub);
++			function.clear();
++			function.Unsigned((u32)stub.size());
++			function.Append(stub);
+ 		}
+-		header->runs = NEVER_COMPILE;
+-		slots.push_back(slot);
++		functions.push_back({ item.slot, function });
+ 	}
+-	if (items.empty())
++	const bool ok = Install(functions);
++	for (const Item &item : items) {
++		BlockHeader *header = HeaderAt(arena_, item.offset);
++		if (ok) {
++			header->runs = std::max(regionThreshold, 1);
++			header->slot = item.slot;
++		} else {
++			usedSlots_.erase(std::find(usedSlots_.begin(), usedSlots_.end(), item.slot));
++			freeSlots_.push_back(item.slot);
++		}
++	}
++	if (!ok)
++		rejected = (int)items.size();
++	g_wasmJitStats.blocks += (int)items.size() - rejected;
++	g_wasmJitStats.rejected += rejected;
++	NoteTime(start);
++}
++
++// Replaces the function of a block that runs very often with one that goes on to the blocks after it.
++void IRWasmJit::CompileHot() {
++	const double start = emscripten_get_now();
++	const WasmJitSpace space = GetSpace();
++	auto resolve = [&](u32 pc) {
++		const u32 offset = *mips_->space->GetBlockShadowEntry(pc);
++		if (offset > Memory::BLOCK_SHADOW_HOOK_NO_JIT) {
++			if (const u32 slot = HeaderAt(arena_, offset)->slot)
++				return Target{ offset, slot, 0 };
++		}
++		return Target{};
++	};
++	auto instCount = [&](u32 offset) {
++		const int num = blocks_.FindByEntry(offset);
++		return blocks_.IsValidBlock(num) ? blocks_.GetBlock(num)->GetNumIRInstructions() : 0;
++	};
++	// Each block should be in about one region, or there's so much code that it runs slower. So a region ends where
++	// another one starts, unless that's small, like a short function.
++	auto wanted = [&](u32 offset) {
++		auto found = regions_.find(offset);
++		if (found == regions_.end())
++			return !starts_.count(blocks_.GetBlock(blocks_.FindByEntry(offset))->GetOriginalStart()) || Runs(offset) >= regionThreshold / FRACTION;
++		return found->second <= MAX_INLINED_INSTS;
++	};
++	std::vector<std::pair<int, WasmJitBytes>> functions;
++	int compiledBlocks = 0;
++	while (!hot_.empty() && functions.empty()) {
++		const u32 offset = hot_.front();
++		hot_.pop_front();
++		const int num = blocks_.FindByEntry(offset);
++		const u32 slot = HeaderAt(arena_, offset)->slot;
++		if (!blocks_.IsValidBlock(num) || !slot)
++			continue;
++		const u32 pc = blocks_.GetBlock(num)->GetOriginalStart();
++		if (*mips_->space->GetBlockShadowEntry(pc) != offset)
++			continue;
++		Region region = FindRegion(pc, offset, arena_, mips_, instCount, wanted);
++		WasmJitBytes function;
++		if (region.nodes.empty() || !BlockCompiler(space, resolve).Analyse(&region) || !BlockCompiler(space, resolve).Compile(&region, &function)) {
++			g_wasmJitStats.rejectedRegions++;
++			continue;
++		}
++		compiledBlocks += (int)region.nodes.size();
++		int insts = 0;
++		for (const Region::Node &node : region.nodes) {
++			insts += node.count;
++			// It gets its own region only if it still runs often on its own.
++			if (!regions_.count(node.offset)) {
++				regions_[node.offset] = 0;
++				HeaderAt(arena_, node.offset)->runs = std::max(regionThreshold, 1);
++			}
++		}
++		regions_[offset] = insts;
++		functions.push_back({ (int)slot, function });
++	}
++	if (functions.empty())
+ 		return;
++	if (Install(functions)) {
++		for (const auto &function : functions)
++			Warm(function.first);
++		g_wasmJitStats.regions += (int)functions.size();
++		g_wasmJitStats.regionBlocks += compiledBlocks;
++	} else {
++		g_wasmJitStats.rejectedRegions += (int)functions.size();
++	}
++	NoteTime(start);
++}
++
++WasmJitSpace IRWasmJit::GetSpace() {
++	return WasmJitSpace{ (u32)(uintptr_t)mips_->space->base, (u32)(uintptr_t)mips_->space->blockShadow, (u32)(uintptr_t)arena_.data() };
++}
+ 
+-	Bytes module, section;
++void IRWasmJit::NoteTime(double start) {
++	const double spent = emscripten_get_now() - start;
++	g_wasmJitStats.ms += spent;
++	g_wasmJitStats.longestMs = std::max(g_wasmJitStats.longestMs, spent);
++}
++
++// Makes a module of the functions and puts them into their slots of the table.
++bool IRWasmJit::Install(const std::vector<std::pair<int, WasmJitBytes>> &functions) {
++	WasmJitBytes module, section;
+ 	module.insert(module.end(), { 0, 'a', 's', 'm', 1, 0, 0, 0 });
+ 	section.push_back(SIG_COUNT);
+ 	section.insert(section.end(), std::begin(signatures), std::end(signatures));
+@@ -1557,46 +2191,30 @@ void IRWasmJit::CompileWaiting() {
+ 	section.insert(section.end(), { 1, 'e', 1, 't', 1, 0x70, 0, 0 });
+ 	module.Section(2, section);
+ 	section.clear();
+-	section.Unsigned((u32)items.size() + 1);
++	section.Unsigned((u32)functions.size() + 1);
+ 	section.push_back(SIG_DISPATCH);
+-	section.insert(section.end(), items.size(), SIG_BLOCK);
++	section.insert(section.end(), functions.size(), SIG_BLOCK);
+ 	module.Section(3, section);
+ 	section.clear();
+-	section.Unsigned((u32)std::count_if(slots.begin(), slots.end(), [](int slot) { return slot != 0; }));
+-	for (size_t i = 0; i < slots.size(); i++) {
+-		if (slots[i]) {
+-			section.push_back(0);
+-			section.push_back(I32_CONST);
+-			section.Signed(slots[i]);
+-			section.push_back(END);
+-			section.push_back(1);
+-			section.Unsigned((u32)i + 1);
+-		}
++	section.Unsigned((u32)functions.size());
++	for (size_t i = 0; i < functions.size(); i++) {
++		section.push_back(0);
++		section.push_back(I32_CONST);
++		section.Signed(functions[i].first);
++		section.push_back(END);
++		section.push_back(1);
++		section.Unsigned((u32)i + 1);
+ 	}
+ 	module.Section(9, section);
+ 	section.clear();
+-	section.Unsigned((u32)items.size() + 1);
+-	section.Append(code);
++	section.Unsigned((u32)functions.size() + 1);
++	section.Append(DispatchFunction(GetSpace()));
++	for (const auto &function : functions)
++		section.Append(function.second);
+ 	module.Section(10, section);
+-
+-	const bool ok = WasmJitInstall(module.data(), (int)module.size()) != 0;
+-	for (size_t i = 0; i < slots.size(); i++) {
+-		if (!slots[i])
+-			continue;
+-		if (ok) {
+-			HeaderAt(arena_, items[i].offset)->slot = slots[i];
+-			g_wasmJitStats.blocks++;
+-		} else {
+-			usedSlots_.erase(std::find(usedSlots_.begin(), usedSlots_.end(), slots[i]));
+-			freeSlots_.push_back(slots[i]);
+-			g_wasmJitStats.rejected++;
+-		}
+-	}
+-	const double spent = emscripten_get_now() - start;
+ 	g_wasmJitStats.modules++;
+ 	g_wasmJitStats.bytes += (int)module.size();
+-	g_wasmJitStats.ms += spent;
+-	g_wasmJitStats.longestMs = std::max(g_wasmJitStats.longestMs, spent);
++	return WasmJitInstall(module.data(), (int)module.size()) != 0;
+ }
+ 
+ // See IRInterpreterJit::RunBlocksUntilDowncount.
+@@ -1613,7 +2231,7 @@ void IRWasmJit::RunBlocksUntilDowncount() {
+ 			continue;
+ 		}
+ 		BlockHeader *header = HeaderAt(arena_, offset);
+-		if (!header->slot && header->runs != NEVER_COMPILE && header->runs++ >= threshold) {
++		if (!header->slot && header->runs < NEVER_COMPILE && (int)header->runs++ >= threshold) {
+ 			header->runs = NEVER_COMPILE;
+ 			waiting_.push_back(offset);
+ 			if (waiting_.size() >= MAX_BATCH || threshold == 0)
+@@ -1637,8 +2255,18 @@ void IRWasmJit::RunLoopUntil(u64 globalticks) {
+ 		CoreTiming::Advance(mips_);
+ 		if (coreState != 0)
+ 			break;
+-		if (!waiting_.empty() && ++slicesWaited_ >= MAX_SLICES_WAITING)
++		if (!waiting_.empty() && ++slicesWaited_ >= MAX_SLICES_WAITING) {
++			slicesWaited_ = 0;
+ 			CompileWaiting();
++		}
++		// When a game loads, a lot gets hot at once. A pause for all of it would be heard.
++		if (!hot_.empty()) {
++			const double now = emscripten_get_now();
++			if (now >= nextRegion_ || regionThreshold == 0) {
++				CompileHot();
++				nextRegion_ = now + (emscripten_get_now() - now) * REGION_PAUSE;
++			}
++		}
+ 		RunBlocksUntilDowncount();
+ 	}
+ }
+diff --git a/Core/MIPS/IR/IRWasmJit.h b/Core/MIPS/IR/IRWasmJit.h
+index f82520dc6f3404a3e095028113b583e4afab8d0b..9c7866b0de344e5e69cdade38222969186c27b01 100644
+--- a/Core/MIPS/IR/IRWasmJit.h
++++ b/Core/MIPS/IR/IRWasmJit.h
+@@ -18,17 +18,25 @@
+ 
+ #if PPSSPP_PLATFORM(EMSCRIPTEN)
+ 
++#include <deque>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "Core/MIPS/IR/IRJit.h"
+ 
+ namespace MIPSComp {
+ 
++struct WasmJitSpace;
++struct WasmJitBytes;
++
+ struct WasmJitStats {
+ 	int modules;
+ 	int blocks;       // Compiled to WebAssembly
+ 	int rejected;     // Left to the interpreter
++	int regions;
++	int regionBlocks;  // In all regions together
++	int rejectedRegions;
+ 	int bytes;
+ 	double ms;        // Spent compiling
+ 	double longestMs;
+@@ -41,6 +49,10 @@ extern WasmJitStats g_wasmJitStats;
+ // a function that takes the MIPSState and returns the next PC. Blocks go on to each other by tail calls, at the
+ // same places and under the same conditions as IRInterpret does, so events happen at the same instruction.
+ //
++// A block's function counts its runs. When it has run very often, a region takes its place in the table: one function
++// for the blocks that can be reached from there, with loops and called functions, which keeps registers in locals from
++// one block to the next. It makes the same checks between blocks, and leaves where one fails.
++//
+ // The word before a block's IR in the arena tells how it runs: see BlockHeader.
+ class IRWasmJit : public IRInterpreterJit {
+ public:
+@@ -53,6 +65,8 @@ class IRWasmJit : public IRInterpreterJit {
+ 
+ 	// How often a block runs in the interpreter first. 0 compiles everything at once, for tests.
+ 	static int threshold;
++	// And how often as a function, before it becomes a region. -1 for never.
++	static int regionThreshold;
+ 
+ protected:
+ 	CompileResult CompileTargetBlock(int block_num, const std::vector<IRInst> &instructions) override;
+@@ -62,10 +76,21 @@ class IRWasmJit : public IRInterpreterJit {
+ 	void RunBlocksUntilDowncount();
+ 	// Compiles the waiting blocks into one module.
+ 	void CompileWaiting();
++	void CompileHot();
++	static void CountReached(MIPSState *jit, const IRInst *offset);
++	int Runs(u32 offset);
+ 	int AllocateSlot();
++	WasmJitSpace GetSpace();
++	bool Install(const std::vector<std::pair<int, WasmJitBytes>> &functions);
++	void NoteTime(double start);
+ 
+ 	std::vector<u32> waiting_;  // Arena offsets
+ 	int slicesWaited_ = 0;
++	std::deque<u32> hot_;  // Arena offsets
++	double nextRegion_ = 0;  // When the next one may be compiled
++	std::unordered_set<u32> starts_;  // Addresses where regions may start
++	// The blocks in regions, by arena offset: how many instructions the region has that starts there, or 0.
++	std::unordered_map<u32, int> regions_;
+ 	// In this thread's function table.
+ 	std::vector<int> freeSlots_;
+ 	std::vector<int> usedSlots_;

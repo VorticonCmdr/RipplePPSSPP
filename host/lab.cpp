@@ -218,8 +218,9 @@ static void SendJitReport() {
 		}
 	}
 	std::sort(ops.rbegin(), ops.rend());
-	std::string text = StringFromFormat("%d blocks in %d modules, %d KB, %d rejected, %.1f ms, longest %.1f ms\n",
-		stats.blocks, stats.modules, stats.bytes / 1024, stats.rejected, stats.ms, stats.longestMs);
+	std::string text = StringFromFormat("%d blocks and %d regions of %d blocks in %d modules, %d KB, %d and %d rejected, %.1f ms, longest %.1f ms\n",
+		stats.blocks, stats.regions, stats.regionBlocks, stats.modules, stats.bytes / 1024, stats.rejected, stats.rejectedRegions, stats.ms,
+		stats.longestMs);
 	for (const auto &[count, op] : ops) {
 		text += StringFromFormat("%10u  %s\n", count, GetIRMeta((IROp)op)->name);
 	}

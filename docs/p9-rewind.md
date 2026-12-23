@@ -45,7 +45,8 @@ The first demanding commercial game measured. It runs from start to the first fi
 | Without a speed limit, in the fight | about 360 ms per emulated second at 2x |
 
 In a profile of the fight, 56% of the emulation thread is JIT code, and drawing commands take only about 50 ms per emulated second.
-So faster drawing (WebGPU, for example) would not help this game, but a better JIT would. Without graphics:
+So faster drawing (WebGPU, for example) would not help this game, but a better JIT would. The [next step](p9-loops.md) brought
+only 3% here, because the game has no dominant loop. Without graphics, before that step:
 
 | ms per emulated second | |
 |---|---:|

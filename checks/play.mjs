@@ -4,6 +4,7 @@
 import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { loadavg } from 'node:os'
+import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
 import { clock, eventsFromPresses, readPresses } from '../lab/input.mjs'
@@ -15,6 +16,8 @@ const { values, positionals } = parseArgs({
     press: { type: 'string', default: '' },
     seconds: { type: 'string', default: '100' },
     scale: { type: 'string', default: '2' }, // Picture resolution, 1 to 4
+    build: { type: 'string' }, // Another folder than build/web
+    rewind: { type: 'string', default: 'on' }, // or off
     json: { type: 'string' },
   },
 })
@@ -22,7 +25,7 @@ if (positionals.length !== 1) throw Error('Give one program to play.')
 const presses = await readPresses(values.press)
 const seconds = Number(values.seconds)
 
-const site = await serve()
+const site = await serve({ builds: values.build ? { b: resolve(values.build) } : {} })
 const browser = await chromium.launch({
   channel: 'chrome',
   args: ['--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
@@ -33,9 +36,9 @@ try {
   const page = await browser.newPage()
   // The clock picks the game's random numbers, so every run is the same game.
   await page.addInitScript((options) => (window.rippleOptions = options), {
-    rewind: true, scale: Number(values.scale), lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
+    rewind: values.rewind === 'on', scale: Number(values.scale), lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
   })
-  await page.goto(site.url)
+  await page.goto(site.url + (values.build ? 'b/' : ''))
   const session = await browser.newBrowserCDPSession()
   const begin = Date.now()
   await page.setInputFiles('#file', positionals[0])
