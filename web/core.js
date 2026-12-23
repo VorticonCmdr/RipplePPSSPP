@@ -14,7 +14,10 @@ let slots = () => {}
 let core = null
 
 // Both large files together, unpacked. Only for the progress display, so roughly right is enough.
-const downloadSize = 24.3e6
+const downloadSize = 16e6
+
+// The PSP's Japanese and Korean fonts, almost as large as the rest of the download. host/CMakeLists.txt leaves them out.
+const largeFonts = ['jpn0.pgf', 'kr0.pgf']
 
 // Loading begins with the page, not with the first program: on a slow line it takes a minute.
 const loading = load()
@@ -40,12 +43,43 @@ async function load() {
   try {
     const { default: createPPSSPP } = await import(module)
     core = await create(createPPSSPP)
+    for (const name of largeFonts) addOnFirstUse('/assets/flash0/font', name)
   } catch (error) {
     console.error(error)
     throw Error('The emulator could not be loaded. Check your connection and reload the page.')
   } finally {
     globalThis.fetch = plainFetch
   }
+}
+
+// A file that is fetched when the emulator first asks for its size or contents. It waits meanwhile, and so
+// does the game. This worker may wait for a request, because nothing else depends on it.
+function addOnFirstUse(folder, name) {
+  const { FS } = core
+  const path = `${folder}/${name}`
+  if (FS.analyzePath(path).exists) return // An older build in lab/, with all files inside.
+  const node = FS.create(path, 0o444)
+  let bytes = null
+  const read = () => {
+    if (bytes) return bytes
+    send({ type: 'font', state: 'loading' })
+    const request = new XMLHttpRequest()
+    request.open('GET', new URL(name, module), false)
+    request.responseType = 'arraybuffer'
+    try {
+      request.send()
+    } catch {
+      // Offline. The status is 0 then.
+    }
+    if (request.status !== 200) {
+      send({ type: 'font', state: 'failed' })
+      throw new FS.ErrnoError(29) // EIO. Without it, the game has to do without this font.
+    }
+    send({ type: 'font', state: 'loaded' })
+    return (bytes = new Uint8Array(request.response))
+  }
+  Object.defineProperty(node, 'contents', { get: read })
+  Object.defineProperty(node, 'usedBytes', { get: () => read().length })
 }
 
 const create = (createPPSSPP) =>

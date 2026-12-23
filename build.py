@@ -156,7 +156,7 @@ def web(args):
 def site(args):
     out = ROOT / 'build/site'
     core = {name: scrub((ROOT / 'build/web' / name).read_bytes())
-            for name in ('rippleppsspp.js', 'rippleppsspp.wasm', 'rippleppsspp.data')}
+            for name in ('rippleppsspp.js', 'rippleppsspp.wasm', 'rippleppsspp.data', 'jpn0.pgf', 'kr0.pgf')}
     app = {path.name: path.read_bytes() for path in sorted((ROOT / 'web').iterdir())
            if path.name != 'serve.js' and not path.name.startswith('.')}
     pages = {name: app.pop(name) for name in FIXED}

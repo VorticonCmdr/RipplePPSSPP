@@ -5,7 +5,13 @@ target_link_libraries(rippleppsspp Core)
 set(assets ${CMAKE_SOURCE_DIR}/assets)
 set(preload)
 # What a game can ask for: PSP fonts, compatibility settings, and the system dialogs' text and images.
-foreach(name flash0 compat.ini knownfuncs.ini lang langregion.ini ppge_atlas.meta ppge_atlas.zim)
+# The two large fonts are most of it, and few games need them. web/core.js fetches them on first use.
+set(large_fonts jpn0.pgf kr0.pgf)
+file(GLOB fonts RELATIVE ${assets} CONFIGURE_DEPENDS ${assets}/flash0/font/*.pgf)
+foreach(name ${large_fonts})
+	list(REMOVE_ITEM fonts flash0/font/${name})
+endforeach()
+foreach(name ${fonts} compat.ini knownfuncs.ini lang/en_US.ini langregion.ini ppge_atlas.meta ppge_atlas.zim)
 	list(APPEND preload "SHELL:--preload-file ${assets}/${name}@/assets/${name}")
 endforeach()
 
@@ -24,3 +30,6 @@ target_link_options(rippleppsspp PRIVATE
 	-sINITIAL_MEMORY=1073741824 -sSTACK_SIZE=4194304 -sDEFAULT_PTHREAD_STACK_SIZE=2097152
 	-sPTHREAD_POOL_SIZE=12 -sPTHREAD_POOL_SIZE_STRICT=0)
 set_target_properties(rippleppsspp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/../web)
+foreach(name ${large_fonts})
+	configure_file(${assets}/flash0/font/${name} ${CMAKE_BINARY_DIR}/../web/${name} COPYONLY)
+endforeach()

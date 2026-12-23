@@ -12,6 +12,7 @@ import { chromium } from 'playwright-core'
 const project = resolve(fileURLToPath(import.meta.url), '../..')
 const root = join(project, 'build/site')
 const program = join(project, 'vendor/ppsspp/pspautotests/demos/cube.pbp')
+const fontProgram = join(project, 'vendor/ppsspp/pspautotests/tests/font/glyphs.prx')
 const base = '/some/sub/folder/'
 const broken = '/some/sub/broken/' // The same site with a service worker that adds nothing.
 const sibling = '/some/sub/other.html'
@@ -38,7 +39,7 @@ async function load() {
   for (const entry of entries.filter((entry) => !entry.isDirectory())) {
     const path = join(entry.parentPath, entry.name)
     const data = await readFile(path)
-    const packed = ['.js', '.wasm', '.data', '.css', '.html', '.txt'].includes(extname(path).toLowerCase())
+    const packed = ['.js', '.wasm', '.data', '.pgf', '.css', '.html', '.txt'].includes(extname(path).toLowerCase())
     files.set(relative(root, path).split(sep).join('/'), {
       data,
       gzip: packed ? gzipSync(data) : null,
@@ -132,6 +133,8 @@ async function check(own, files) {
     await page.waitForTimeout(1500)
     const frames = (await page.evaluate(() => ripple.stats()?.frames)) - first.frames
     expect(first.phase === 'started' && frames > 10, `${visit}: cube.pbp starts in ${ms.toFixed(0)} ms, then ${frames} frames in 1.5 s ${first.errors}`)
+    const fonts = log.slice(page.from).filter(({ path }) => path.endsWith('.pgf'))
+    expect(!fonts.length, `${visit}: the large PSP fonts are not downloaded`)
     const core = log.slice(page.from).filter(({ path }) => /\.(wasm|data)$/.test(path))
     console.log(`      core files from the server: ${core.map(({ path, status }) => `${extname(path)} ${status}`).join(', ') || 'none, all cached'}`)
   }
@@ -161,6 +164,14 @@ async function check(own, files) {
   await devtools.send('Page.reload', { ignoreCache: true }).catch(() => {})
   await page.waitForTimeout(1500)
   expect((await isolated(page)) && page.loads === 2, `forced reload: isolated with ${page.loads - 1} extra load(s)`)
+
+  await page.goto(origin + base)
+  await isolated(page)
+  page.from = log.length
+  await page.setInputFiles('#file', fontProgram)
+  await page.waitForFunction(() => ['error', 'exited'].includes(ripple.phase), null, { timeout: 20000 }).catch(() => {})
+  const fonts = log.slice(page.from).filter(({ path }) => path.endsWith('.pgf')).map(({ path, status }) => `${path.split('/').pop()} ${status}`)
+  expect(fonts.sort().join() === 'jpn0.pgf 200,kr0.pgf 200', `a program with PSP fonts gets both: ${fonts}`)
 
   await page.goto(`${origin}${base}license.html`)
   expect(await page.getByText('GNU General Public License').isVisible(), 'the license notice opens')

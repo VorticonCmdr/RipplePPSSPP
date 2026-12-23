@@ -149,6 +149,11 @@ function receive({ data }) {
       $('pause').disabled = !input
       updatePause()
       break
+    case 'font': // One of the two large ones, on first use. The game waits for it.
+      if (phase === 'error') break
+      if (data.state === 'failed') showError('A PSP font could not be downloaded, so some text may be missing. Check your connection, then open the game again.')
+      else status(data.state === 'loading' ? 'Downloading a PSP font for this game' : phase === 'started' ? program : `Starting ${program}`, phase === 'started' ? 'on' : undefined)
+      break
     case 'log': {
       const line = String(data.line).slice(0, 2000)
       log.push(line)
