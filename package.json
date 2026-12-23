@@ -7,7 +7,10 @@
     "check:browser": "node checks/browser.mjs",
     "check:pictures": "node checks/pictures.mjs",
     "check:play": "node checks/play.mjs",
-    "check:units": "node checks/sound.mjs && node checks/disc.mjs"
+    "check:controls": "node checks/controls.mjs",
+    "check:saves": "node checks/saves.mjs",
+    "check:site": "node checks/site.mjs",
+    "check:units": "node checks/sound.mjs && node checks/disc.mjs && node checks/zip.mjs && node checks/files.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.66.1"

@@ -152,4 +152,6 @@ Confirmed on 2026-12-23.
 - **P1 is done.** See the [results](docs/p1-results.md). Rendering stays in a worker.
 - **P2 is done.** See the [results](docs/p2-results.md), which hold the speed, memory and startup
   baseline. Displays that are not 60 Hz are still untested.
-- **P3 is next.**
+- **P3 is done except for publishing.** See the [results](docs/p3-results.md). The site build is ready
+  and tested. It needs a home and a public source address first.
+- **P4 is next.** The scripted level, fixed clock and picture comparison from P2 are a start.

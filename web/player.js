@@ -1,25 +1,11 @@
+import { checkFile } from './check.js'
+import { createControls } from './controls.js'
+import { createSaves } from './saves.js'
+
 const $ = (id) => document.getElementById(id)
 const query = new URLSearchParams(location.search)
 
 const states = ['booting', 'running', 'stopped', 'error']
-const axis = 32767
-
-const buttons = {
-  ArrowUp: 0x10,
-  ArrowRight: 0x20,
-  ArrowDown: 0x40,
-  ArrowLeft: 0x80,
-  KeyX: 0x4000,
-  KeyC: 0x2000,
-  KeyS: 0x8000,
-  KeyD: 0x1000,
-  KeyQ: 0x100,
-  KeyW: 0x200,
-  Enter: 0x8,
-  ShiftRight: 0x1,
-  Backspace: 0x1,
-}
-const stick = { KeyI: [0, 1], KeyK: [0, -1], KeyJ: [-1, 0], KeyL: [1, 0] }
 
 let worker = null
 let stats = null
@@ -34,12 +20,26 @@ const captures = [] // Exact pictures and sound, for checks/pictures.mjs
 let stencil = null
 const errors = []
 const log = []
-const held = new Set()
+let pausedByHand = false
+let current = ['', ''] // The status text and its kind.
+let noticeTimer = 0
 
-function status(text, kind = '') {
+function show(text, kind) {
   $('status').textContent = text
   $('status').title = text
   $('status').className = kind
+}
+
+function status(text, kind = '') {
+  current = [text, kind]
+  show(text, kind)
+}
+
+// Shows a message for a while in place of the current status.
+function notice(text) {
+  show(text, current[1])
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => show(...current), 6000)
 }
 
 function showError(message) {
@@ -55,6 +55,7 @@ function fail(message) {
   status('Stopped by an error', 'bad')
   $('pause').disabled = true
   $('reload').hidden = !worker
+  controls.refresh()
 }
 
 function readStats() {
@@ -116,7 +117,7 @@ function receive({ data }) {
         shared = { buffer: data.buffer, stats: data.stats, input: data.input, sound: data.sound }
         connectSound()
       }
-      sendInput()
+      controls.attach(input)
       break
     case 'started':
       if (phase !== 'starting') break
@@ -124,12 +125,20 @@ function receive({ data }) {
       startedAt = performance.now()
       status(program, 'on')
       $('pause').disabled = !input
+      updatePause()
       break
     case 'log': {
       const line = String(data.line).slice(0, 2000)
       log.push(line)
       if (log.length > 500) log.shift()
       console.debug(line)
+      break
+    }
+    case 'slots':
+    case 'state':
+    case 'storage': {
+      const problem = receiveSaves(data)
+      if (problem) showError(problem)
       break
     }
     case 'capture':
@@ -143,6 +152,7 @@ function receive({ data }) {
       phase = 'exited'
       status('The program ended')
       $('pause').disabled = true
+      controls.refresh()
       break
     case 'error':
       fail(String(data.message))
@@ -181,58 +191,88 @@ function start(file, options = {}) {
   worker.postMessage({ type: 'start', canvas, file, name: program, options }, [canvas])
 }
 
-function open(file) {
+async function open(file) {
   if (!file) return
   if (phase !== 'idle') {
     showError('A program is already open. Choose “Open another” first, which reloads the page.')
     return
   }
   try {
+    const warning = await checkFile(file)
     start(file, {
       cpu: query.get('cpu') === 'interpreter' ? 'interpreter' : 'ir',
       unthrottled: query.has('unthrottled'),
       ...window.rippleOptions, // Set by checks before a file is opened.
     })
+    if (warning) showError(warning)
   } catch (error) {
     if (phase === 'idle') showError(error.message)
     else fail(error.message)
   }
 }
 
-function sendInput() {
-  if (!input) return
-  let mask = 0
-  let x = 0
-  let y = 0
-  for (const code of held) {
-    mask |= buttons[code] ?? 0
-    x += stick[code]?.[0] ?? 0
-    y += stick[code]?.[1] ?? 0
+// The game rests while the user paused it, the tab is hidden or the saves are open.
+function updatePause() {
+  if (phase !== 'started' || !input) return
+  const paused = pausedByHand || document.hidden || $('savesDialog').open
+  Atomics.store(input, 3, Number(paused))
+  $('pause').textContent = paused ? 'Resume' : 'Pause'
+  $('pause').ariaPressed = String(paused)
+  const change = paused ? sound?.context.suspend() : sound?.context.resume()
+  change?.catch(() => {}) // Chrome may still wait for a key or click, see wakeSound.
+  controls.refresh()
+}
+document.addEventListener('visibilitychange', updatePause)
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await $('player').requestFullscreen()
+  } catch {
+    notice('Full screen is not available')
   }
-  Atomics.store(input, 0, mask)
-  Atomics.store(input, 1, x * axis)
-  Atomics.store(input, 2, y * axis)
 }
+document.addEventListener('fullscreenchange', () => {
+  const full = Boolean(document.fullscreenElement)
+  $('fullscreen').textContent = full ? 'Exit full screen' : 'Full screen'
+  $('fullscreen').ariaPressed = String(full)
+  wakePointer()
+})
 
-function releaseAll() {
-  held.clear()
-  sendInput()
+// Full screen hides the pointer and the bar until the mouse moves or the picture is touched.
+let idleTimer = 0
+let pointer = ''
+function wakePointer() {
+  clearTimeout(idleTimer)
+  $('player').classList.remove('idle')
+  if (document.fullscreenElement)
+    idleTimer = setTimeout(() => $('player').classList.add('idle'), 2000)
 }
+for (const type of ['pointermove', 'pointerdown'])
+  $('player').addEventListener(type, (event) => {
+    if (event.target.closest('#touch')) return
+    // Chrome also reports moves when only the page under the pointer changed.
+    const position = `${event.screenX} ${event.screenY}`
+    if (type === 'pointermove' && position === pointer) return
+    pointer = position
+    wakePointer()
+  })
 
-addEventListener('keydown', (event) => {
-  // macOS sends no keyup for keys released while Command is down.
-  if (event.ctrlKey || event.metaKey || event.altKey) return releaseAll()
-  if (phase !== 'started' || !(event.code in buttons || event.code in stick)) return
-  if (event.code === 'Enter' && event.target instanceof HTMLButtonElement) return
-  event.preventDefault()
-  held.add(event.code)
-  sendInput()
+const controls = createControls({
+  player: $('player'),
+  touchRoot: $('touch'),
+  playing: () => phase === 'started',
+  toggleFullscreen,
+  notice,
 })
-addEventListener('keyup', (event) => {
-  if (held.delete(event.code)) sendInput()
+
+const receiveSaves = createSaves({
+  ask: (load, slot) => worker.postMessage({ type: 'state', load, slot }),
+  // Once a program is open, the emulator works on its own copy of the files.
+  canImport: () => phase === 'idle',
 })
-addEventListener('blur', releaseAll)
-document.addEventListener('visibilitychange', () => document.hidden && releaseAll())
+$('savesDialog').addEventListener('toggle', updatePause)
+$('savesDialog').addEventListener('close', () => $('screen').focus({ preventScroll: true }))
 
 $('choose').onclick = () => $('file').click()
 $('file').onchange = () => {
@@ -241,12 +281,12 @@ $('file').onchange = () => {
 }
 $('reload').onclick = () => location.reload()
 $('pause').onclick = () => {
-  const paused = !Atomics.load(input, 3)
-  Atomics.store(input, 3, Number(paused))
-  $('pause').textContent = paused ? 'Resume' : 'Pause'
-  $('pause').ariaPressed = String(paused)
-  if (paused) sound?.context.suspend()
-  else sound?.context.resume()
+  pausedByHand = !pausedByHand
+  updatePause()
+  $('screen').focus({ preventScroll: true })
+}
+$('fullscreen').onclick = () => {
+  toggleFullscreen()
   $('screen').focus({ preventScroll: true })
 }
 $('sound').onclick = () => {
@@ -320,8 +360,8 @@ if (crossOriginIsolated) {
   status('Ready')
 } else {
   showError(
-    'This page needs cross-origin isolation, which its server did not enable. ' +
-      'Start it with “npm run serve” and open the address printed there.',
+    'The player needs a current desktop Chrome with cross-origin isolation, which is not available here. ' +
+      'Reload the page to try again. A private window or an extension may block it.',
   )
   status('Unavailable', 'bad')
 }

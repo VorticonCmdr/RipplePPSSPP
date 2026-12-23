@@ -37,6 +37,7 @@ async function locate(path, games, fixtures) {
     return Object.hasOwn(games, name) ? games[name] : null
   }
   if (first === 'build') return inside(join(project, 'build/web'), rest)
+  if (path === '/LICENSE.TXT') return join(project, 'LICENSE.TXT')
   if (first === 'fixtures') return fixtures ? inside(join(project, 'checks/fixtures'), rest) : null
   return inside(join(project, 'web'), path === '/' ? ['index.html'] : [first, ...rest])
 }

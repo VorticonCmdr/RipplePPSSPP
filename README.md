@@ -4,8 +4,8 @@ A browser PSP player for desktop Chrome, built on
 [PPSSPP](https://github.com/hrydgard/ppsspp). It is unofficial and not affiliated
 with the PPSSPP project. See the [work plan](PLAN.md).
 
-**Status: P2.** A *Lemmings* level plays in Chrome from start to finish at full speed with
-sound. There are no saves yet. See the results of [P2](docs/p2-results.md),
+**Status: P3.** *Lemmings* plays in Chrome at full speed with sound, and saves are kept.
+The player is not online yet. See the results of [P3](docs/p3-results.md), [P2](docs/p2-results.md),
 [P1](docs/p1-results.md) and [P0](docs/p0-results.md).
 
 ## Build and test
@@ -27,9 +27,14 @@ npm run check:browser -- vendor/ppsspp/pspautotests/demos/cube.pbp --animated
 
 python3 build.py nativegl   # OpenGL reference, macOS only
 npm run check:pictures      # compare Chrome's pictures and sound with it
-npm run check:units         # test sound playback and disc reads
+npm run check:units         # test sound playback, disc reads, ZIP files and file checks
+npm run check:controls      # keyboard, gamepad, touch, full screen, pausing
+npm run check:saves         # save states, saves, export and import
 npm run check:play -- --press @presses.txt game.iso   # measure a scripted game
 ```
+
+`python3 build.py site` collects a website in `build/site` that any file server can host,
+and `npm run check:site` tests it. Set `SOURCE_URL` in `build.py` before publishing.
 
 `vendor/ppsspp` stays untouched. Changes live in `patches/`, one per commit in
 the scratch repository `build/src`. Commit there, then run `python3 build.py export`.

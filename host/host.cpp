@@ -47,7 +47,10 @@
 #include "Core/HLE/sceRtc.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HW/Display.h"
+#include "Core/ELF/ParamSFO.h"
 #include "Core/Instance.h"
+#include "Core/SaveState.h"
+#include "Core/Screenshot.h"
 #include "Core/System.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
@@ -91,6 +94,41 @@ void Fail(const std::string &message) {
 
 void Announce(const char *type) {
 	MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: UTF8ToString($0) }); }, type);
+}
+
+// One save state request from the page at a time: 0 = none, 1 = save, 2 = load, and the slot times 4.
+std::atomic<int32_t> g_stateRequest;
+
+// Returns true if there was one.
+bool ProcessSaveStates(bool running) {
+	const int request = g_stateRequest.exchange(0);
+	if (request) {
+		const std::string prefix = SaveState::GetGamePrefix(g_paramSFO);
+		const bool load = (request & 3) == 2;
+		const int slot = request >> 2;
+		auto done = [load, slot](SaveState::Status status, std::string_view message, std::string_view) {
+			const std::string text(message);
+			MAIN_THREAD_ASYNC_EM_ASM({
+				Module.onRipple({ type: 'state', load: !!$0, slot: $1, ok: !!$2, message: UTF8ToString($3) });
+				_free($3);
+			}, load, slot, status != SaveState::Status::FAILURE, strdup(text.c_str()));
+		};
+		if (load) {
+			SaveState::LoadSlot(prefix, slot, done);
+		} else {
+			SaveState::SaveSlot(prefix, slot, done);
+		}
+	}
+	SaveState::Process(running);
+	if (coreState == CORE_REENTER_DISPATCH) {
+		// Loading a state clears the CPU's code caches, which asks for this. Core_RunLoopUntil does the same.
+		coreState = CORE_RUNNING_CPU;
+	}
+	if (SaveState::PollRestartNeeded()) {
+		Fail("The save state could not be loaded, and the game cannot continue. Your saves are unchanged.");
+		coreState = CORE_POWERDOWN;
+	}
+	return request != 0;
 }
 
 class WebGraphicsContext : public OpenGLGraphicsContext {
@@ -219,8 +257,9 @@ void PressScripted(double elapsed) {
 	__CtrlUpdateButtons(held, ~held);
 }
 
-// What NativeFrame and EmuScreen do for one displayed frame, without the UI.
-void RunFrame(Draw::DrawContext *draw) {
+// What NativeFrame and EmuScreen do for one displayed frame, without the UI. A paused frame only shows
+// the last picture again.
+void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	using namespace Draw;
 	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape);
 	const double start = emscripten_get_now();
@@ -229,7 +268,9 @@ void RunFrame(Draw::DrawContext *draw) {
 	draw->BeginFrame(DebugFlags::NONE);
 	gpu->BeginHostFrame(layout);
 	const double elapsed = Elapsed();
-	if (g_options.presses.empty()) {
+	if (paused) {
+		// Emulated time stands still.
+	} else if (g_options.presses.empty()) {
 		ReadInput();
 		CaptureWhenDue(elapsed);
 		PSP_RunLoopWhileState();
@@ -242,6 +283,7 @@ void RunFrame(Draw::DrawContext *draw) {
 	if (coreState == CORE_NEXTFRAME) {
 		coreState = CORE_RUNNING_CPU;
 	}
+	ScreenshotNotifyPostGameRender(draw);  // Save state pictures
 	gpu->PrepareCopyDisplayToOutput(layout);
 	gpu->EndHostFrame();
 	draw->BindFramebufferAsRenderTarget(draw->GetPrimarySwapchain(),
@@ -278,19 +320,30 @@ void EmuThread() {
 			RtcSetBaseTime(g_options.clock);
 		}
 		g_stats[STATE] = RUNNING;
-		Announce("started");
+		// What identifies the game's save states, and its name.
+		MAIN_THREAD_ASYNC_EM_ASM({
+			Module.onRipple({ type: 'started', prefix: UTF8ToString($0), title: UTF8ToString($1) });
+			_free($0);
+			_free($1);
+		}, strdup(SaveState::GetGamePrefix(g_paramSFO).c_str()), strdup(g_paramSFO.GetValueString("TITLE").c_str()));
 		coreState = CORE_RUNNING_CPU;
 		Draw::DrawContext *draw = g_context->GetDrawContext();
 		while (coreState == CORE_RUNNING_CPU) {
 			if (g_input[PAUSE]) {
+				if (ProcessSaveStates(false)) {
+					RunFrame(draw, true);  // Takes the save state's picture.
+				}
 				sleep_ms(10, "pause");
 				continue;
 			}
-			RunFrame(draw);
+			ProcessSaveStates(true);
+			if (coreState == CORE_RUNNING_CPU) {
+				RunFrame(draw);
+			}
 		}
 		if (coreState == CORE_RUNTIME_ERROR || coreState == CORE_STEPPING_CPU) {
 			Fail("The PSP program crashed");
-		} else {
+		} else if (g_stats[STATE] != FAILED) {
 			g_stats[STATE] = STOPPED;
 			Announce("exit");
 		}
@@ -327,6 +380,8 @@ EMSCRIPTEN_KEEPALIVE int ripple_render() {
 EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_stats() { return g_stats; }
 EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_input() { return g_input; }
 
+EMSCRIPTEN_KEEPALIVE void ripple_state(int load, int slot) { g_stateRequest = (load ? 2 : 1) | slot << 2; }
+
 EMSCRIPTEN_KEEPALIVE SoundRing *ripple_sound() { return &g_soundRing; }
 
 static void *RenderThread(void *) {
@@ -357,6 +412,7 @@ static void Configure() {
 	g_Config.bAutoSaveSymbolMap = false;
 	g_Config.bAutoUpgradeFirmware = false;
 	g_Config.bEnableWlan = false;
+	g_Config.bEnableStateUndo = false;  // Would write every state twice. The page asks before replacing one.
 	g_Config.iLanguage = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
 	g_Config.sMACAddress = "02:00:00:00:00:01";  // Locally administered, belongs to nobody.
 	g_Config.bMemStickInserted = true;

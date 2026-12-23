@@ -5,6 +5,7 @@
   build.py native    build the unpatched native reference (headless and unit tests)
   build.py wasm      build the patched headless core for Node
   build.py web       build the browser core into build/web
+  build.py site      collect the website for a plain file server in build/site
   build.py nativegl  build the native reference with OpenGL, for checks/pictures.mjs (macOS)
   build.py export    write the commits in build/src back to patches/
 
@@ -13,8 +14,10 @@ there, then export.
 """
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +38,11 @@ OPTIONS = ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DHEADLESS=ON', '-DHEAD
            '-DUSE_FFMPEG=OFF', '-DUSE_DISCORD=OFF', '-DUSE_MINIUPNPC=OFF', '-DUSE_SYSTEM_LIBPNG=OFF']
 # Not needed for Wasm. Running the tests also leaves logs in pspautotests.
 NOT_COPIED = ('.git', '*.framework', 'pspautotests')
+# Where visitors find the source code of the site, such as 'https://github.com/<name>/<repository>'.
+# The GPL asks for it, so set it before publishing.
+SOURCE_URL = 'https://github.com/VorticonCmdr/RipplePPSSPP'
+# These keep their addresses in every release. All other files go into folders named after their contents.
+FIXED = ('index.html', 'license.html', 'isolate.js', 'sw.js')
 GIT = ['git', '-c', 'user.name=RipplePPSSPP', '-c', 'user.email=noreply@localhost',
        '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false']
 
@@ -145,9 +153,78 @@ def web(args):
     emscripten(args, 'rippleppsspp')
 
 
+def site(args):
+    out = ROOT / 'build/site'
+    core = {name: scrub((ROOT / 'build/web' / name).read_bytes())
+            for name in ('rippleppsspp.js', 'rippleppsspp.wasm', 'rippleppsspp.data')}
+    app = {path.name: path.read_bytes() for path in sorted((ROOT / 'web').iterdir())
+           if path.name != 'serve.js' and not path.name.startswith('.')}
+    pages = {name: app.pop(name) for name in FIXED}
+
+    # A page names the folders of its own release, so a cached file can never meet one of another release.
+    core_folder = folder('core', core)
+    app['core.js'] = swap(app['core.js'], "'./build/", f"'../{core_folder}/")
+    app_folder = folder('app', app)
+    if b"'./core.js', location.href" in app['player.js']:
+        app['player.js'] = swap(app['player.js'], "'./core.js', location.href", f"'./{app_folder}/core.js', location.href")
+    pages['license.html'] = swap(pages['license.html'], '<!-- build.py site describes the source of the build here. -->',
+                                 source_notice())
+    for name in ('index.html', 'license.html'):
+        for file in app:
+            pages[name] = re.sub(rb'((?:src|href)=")(?:\./)?' + re.escape(file.encode()) + b'"',
+                                 rb'\g<1>' + f'{app_folder}/{file}"'.encode(), pages[name])
+
+    if out.exists():
+        shutil.rmtree(out)
+    pages['LICENSE.TXT'] = (ROOT / 'LICENSE.TXT').read_bytes()
+    for parent, files in ((out, pages), (out / app_folder, app), (out / core_folder, core)):
+        parent.mkdir()
+        for name, data in files.items():
+            (parent / name).write_bytes(data)
+    print(f'build/site is ready: {app_folder} and {core_folder}')
+
+
+def folder(name, files):
+    digest = hashlib.sha256()
+    for file, data in sorted(files.items()):
+        digest.update(f'{file} {len(data)}\n'.encode() + data)
+    return f'{name}-{digest.hexdigest()[:12]}'
+
+
+def swap(data, old, new):
+    if data.count(old.encode()) != 1:
+        raise SystemExit(f'site: expected exactly one {old!r} in web/. Adapt build.py to the change.')
+    return data.replace(old.encode(), new.encode())
+
+
+def scrub(data):
+    # Asserts and the asset package name files by their full path, which would publish the builder's user name.
+    # WebAssembly needs a replacement of the same length.
+    path = str(ROOT).encode()
+    return data.replace(path, (b'/ripple' + b'_' * len(path))[:len(path)])
+
+
+def source_notice():
+    def ask(*command):
+        return sh('git', *command, stdout=subprocess.PIPE, text=True).stdout.strip()
+    commit, pin = ask('rev-parse', 'HEAD'), ask('rev-parse', 'HEAD:vendor/ppsspp')
+    changed = bool(ask('status', '--porcelain'))
+    if changed:
+        print(f'WARNING: there are uncommitted changes, so commit {commit[:12]} is not the source of this site.')
+    build = f'<code>{commit}</code>{" with uncommitted changes" if changed else ""}'
+    if SOURCE_URL:
+        build = f'<a href="{SOURCE_URL.rstrip("/")}/tree/{commit}">Source code of this build</a>: commit {build}'
+    else:
+        print('WARNING: SOURCE_URL in build.py is not set, so the site has no link to its source code.\n'
+              '         The GPL requires offering it. Set the address before publishing.')
+        build = f'This is a test build of commit {build}. The address of its source code is not set yet'
+    return (f'<p>{build}. It is based on PPSSPP commit '
+            f'<a href="https://github.com/hrydgard/ppsspp/tree/{pin}"><code>{pin[:12]}</code></a>.</p>')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('step', choices=('setup', 'source', 'native', 'nativegl', 'wasm', 'web', 'export'))
+    parser.add_argument('step', choices=('setup', 'source', 'native', 'nativegl', 'wasm', 'web', 'site', 'export'))
     parser.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 4) - 2))
     parser.add_argument('--force', action='store_true', help='source: discard changes in build/src')
     args = parser.parse_args()

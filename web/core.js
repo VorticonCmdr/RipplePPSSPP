@@ -1,17 +1,24 @@
 import { openDisc } from './disc.js'
+import { claim, MemoryStick, openRoot } from './memstick.js'
 
 // The module worker. It loads the emulator, hands the canvas to the render thread and then only serves
 // file reads and thread starts, so nothing here depends on the page's own thread.
-const module = '/build/rippleppsspp.js'
+const module = new URL('./build/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
 const send = (message) => postMessage(message)
 const fail = (error) => send({ type: 'error', message: String(error?.message ?? error) })
 
+const memstick = '/memstick'
+const slotCount = 5
+let stick = null
+let slots = () => {}
+let core = null
+
 async function start({ canvas, file, name, options = {} }) {
   const { default: createPPSSPP } = await import(module)
-  const core = await createPPSSPP({
+  core = await createPPSSPP({
     // The asset package is otherwise looked for next to this script.
-    locateFile: (path) => new URL(path, new URL(module, location.href)).href,
-    onRipple: send,
+    locateFile: (path) => new URL(path, module).href,
+    onRipple: receive,
     onAbort: fail,
     print: (line) => send({ type: 'log', line }),
     printErr: (line) => send({ type: 'log', line }),
@@ -24,6 +31,14 @@ async function start({ canvas, file, name, options = {} }) {
     input: core._ripple_input(),
     sound: core._ripple_sound(),
   })
+
+  await claim()
+  FS.mkdir(memstick)
+  stick = new MemoryStick(core, memstick, await openRoot(), (state, error) => {
+    send({ type: 'storage', state, error })
+    if (state === 'saved') slots()
+  })
+  await stick.load()
 
   // WORKERFS shows the file to the emulator without copying it. The reading itself is ours.
   const disc = openDisc(file)
@@ -57,6 +72,31 @@ async function start({ canvas, file, name, options = {} }) {
   if (result) throw Error('Could not start the render thread (error ' + result + ')')
 }
 
+// Messages from the emulator go to the page. Some need an answer from the files first.
+function receive(message) {
+  send(message)
+  if (message.type === 'started') {
+    slots = () => send({ type: 'slots', slots: listSlots(message.prefix) })
+    slots()
+  }
+}
+
+// What the page shows for each save state: when it was made, and a small JPEG if there is one.
+function listSlots(prefix) {
+  const { FS } = core
+  const base = `${memstick}/PSP/PPSSPP_STATE/${prefix}`
+  return Array.from({ length: slotCount }, (_, slot) => {
+    const state = `${base}_${slot}.ppst`
+    if (!FS.analyzePath(state).exists) return null
+    const picture = `${base}_${slot}.jpg`
+    return {
+      time: Number(FS.stat(state).mtime),
+      picture: FS.analyzePath(picture).exists ? FS.readFile(picture) : null,
+    }
+  })
+}
+
 addEventListener('message', ({ data }) => {
   if (data?.type === 'start') start(data).catch(fail)
+  if (data?.type === 'state') core._ripple_state(data.load ? 1 : 0, data.slot)
 })
