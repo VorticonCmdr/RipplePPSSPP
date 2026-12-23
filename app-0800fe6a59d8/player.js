@@ -74,6 +74,7 @@ function readStats() {
     loops: at(3),
     renderUs: at(4) >>> 0,
     soundDropped: at(6),
+    soundRepeatedMs: at(19),
     soundUnderruns: at(7),
     soundPeak: at(8),
     slowestUs: at(9),
@@ -91,7 +92,7 @@ function readStats() {
 }
 
 function coreUrl() {
-  const url = new URL(query.get('core') || './app-9a50292b7063/core.js', location.href)
+  const url = new URL(query.get('core') || './app-0800fe6a59d8/core.js', location.href)
   if (url.origin !== location.origin) throw Error('The core must come from the same origin.')
   return url
 }

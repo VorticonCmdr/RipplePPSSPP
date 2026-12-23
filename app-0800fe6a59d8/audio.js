@@ -6,6 +6,11 @@ const mask = capacity - 1
 const target = 1680 // Frames to keep queued, 38 ms. PPSSPP's own default.
 const excess = 1200 // Skip ahead when this much more than the target stays queued.
 const maxBend = 0.0045 // Largest speed change to follow the emulator's clock. Inaudible.
+const low = 320 // With less than this queued, repeat a little instead of running dry.
+const blend = 160 // Frames to fade from one place in the sound to another.
+const [shortest, longest] = [220, 880] // Of a repetition, 5 to 20 ms.
+const length = 384 // Frames to compare to find what fits.
+const maxRepeated = 3000 // 68 ms. After that the emulator isn't just late.
 
 class PspSound extends AudioWorkletProcessor {
   constructor() {
@@ -18,6 +23,7 @@ class PspSound extends AudioWorkletProcessor {
       this.playing = false
       this.position = 0 // Fraction of a frame between the read cursor and the next one.
       this.last = [0, 0]
+      this.blending = 0
     }
   }
 
@@ -41,6 +47,22 @@ class PspSound extends AudioWorkletProcessor {
       this.level = target
       this.lowest = Infinity
       this.window = 0
+      this.repeated = 0
+      this.blending = 0
+    }
+
+    if (queued > low + longest) this.repeated = 0 // More than a repetition can leave, so new sound arrived.
+    if (queued < low && !this.blending && !Atomics.load(this.input, 3)) {
+      const back = this.repetition(read, queued)
+      if (back) {
+        read -= back
+        queued += back
+        this.lowest = 0
+        this.repeated += back
+        this.offset = back
+        this.blending = blend
+        Atomics.add(this.stats, 19, Math.round((back * 1000) / pspRate))
+      }
     }
 
     // Emulation delivers sound in bursts, so only a high low-water mark means there is too much.
@@ -48,8 +70,11 @@ class PspSound extends AudioWorkletProcessor {
     this.window += left.length
     if (this.window >= sampleRate / 4) {
       if (this.lowest > target + excess) {
-        read += this.lowest - target
-        queued -= this.lowest - target
+        const skip = this.lowest - target
+        read += skip
+        queued -= skip
+        this.offset = -skip
+        this.blending = blend
         this.level = queued
       }
       this.lowest = Infinity
@@ -67,6 +92,13 @@ class PspSound extends AudioWorkletProcessor {
       const scale = this.volume / 32768
       left[i] = (this.samples[a] + (this.samples[b] - this.samples[a]) * this.position) * scale
       right[i] = (this.samples[a + 1] + (this.samples[b + 1] - this.samples[a + 1]) * this.position) * scale
+      if (this.blending > 0) {
+        const c = ((read + this.offset) & mask) * 2
+        const d = ((read + this.offset + 1) & mask) * 2
+        const old = this.blending / blend
+        left[i] += ((this.samples[c] + (this.samples[d] - this.samples[c]) * this.position) * scale - left[i]) * old
+        right[i] += ((this.samples[c + 1] + (this.samples[d + 1] - this.samples[c + 1]) * this.position) * scale - right[i]) * old
+      }
       if (this.volume < 1) this.volume = Math.min(1, this.volume + 1 / 256)
       peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]))
       this.position += step
@@ -74,6 +106,7 @@ class PspSound extends AudioWorkletProcessor {
       this.position -= whole
       read += whole
       queued -= whole
+      if (this.blending > 0) this.blending = Math.max(0, this.blending - whole)
     }
     Atomics.store(this.cursors, 1, read)
     if (peak * 32768 > Atomics.load(this.stats, 8)) Atomics.store(this.stats, 8, Math.round(peak * 32768))
@@ -85,6 +118,27 @@ class PspSound extends AudioWorkletProcessor {
       this.fade(left, right, i)
     }
     return true
+  }
+
+  // The emulator is late. Returns how many frames to go back so that what was just heard fits best with what came
+  // before the new place, or 0 if that isn't possible.
+  repetition(read, queued) {
+    if (queued < blend + 2 || this.repeated > maxRepeated || read >>> 0 < length + longest) return 0
+    const at = (frame) => this.samples[(frame & mask) * 2] + this.samples[(frame & mask) * 2 + 1] / 2
+    let best = 0
+    let bestScore = -Infinity
+    for (let back = shortest; back <= longest; back += 2) {
+      let product = 0
+      let energy = 1
+      for (let i = 2; i <= length; i += 3) {
+        const other = at(read - back - i)
+        product += at(read - i) * other
+        energy += other * other
+      }
+      const score = product / Math.sqrt(energy)
+      if (score > bestScore) [best, bestScore] = [back, score]
+    }
+    return best
   }
 
   // Let the last value die away instead of cutting it off, which would click.
