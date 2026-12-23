@@ -74,6 +74,7 @@ function readStats() {
     loops: at(3),
     renderUs: at(4) >>> 0,
     soundDropped: at(6),
+    soundRepeatedMs: at(19),
     soundUnderruns: at(7),
     soundPeak: at(8),
     slowestUs: at(9),

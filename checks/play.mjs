@@ -55,7 +55,7 @@ try {
       return {
         speed: (to.emulatedMs - from.emulatedMs) / ms, fps: ((to.frames - from.frames) * 1000) / ms,
         slowestMs: to.slowestUs / 1000, renderMs: (to.renderUs - from.renderUs) / 1000 / ms,
-        gaps: to.soundUnderruns - from.soundUnderruns, dropped: to.soundDropped - from.soundDropped,
+        gaps: to.soundUnderruns - from.soundUnderruns, dropped: to.soundDropped - from.soundDropped, repeated: to.soundRepeatedMs,
         discMB: to.discKB / 1024, emulatedMs: to.emulatedMs,
       }
     }))
@@ -80,7 +80,7 @@ console.log(`Load          ${loadavg()[0].toFixed(1)} (1 min average)`)
 console.log(`First picture ${startMs} ms after opening the file`)
 console.log(`Speed         average ${((total('speed') / samples.length) * 100).toFixed(1)}%, slowest second ${(speeds[0] * 100).toFixed(0)}%, ${slow.length} of ${samples.length} seconds below 97%`)
 console.log(`Longest frame ${sorted('slowestMs').at(-1).toFixed(0)} ms; in the median second ${sorted('slowestMs')[samples.length >> 1].toFixed(0)} ms`)
-console.log(`Sound         ${total('gaps')} gaps, ${total('dropped')} samples dropped`)
+console.log(`Sound         ${total('gaps')} gaps, ${total('dropped')} samples dropped, ${samples.at(-1).repeated} ms repeated to hide lateness`)
 console.log(`Memory        ${renderer.toFixed(0)} MB at most in Chrome's page process`)
 console.log(`Disc          ${samples.at(-1).discMB.toFixed(0)} MB read`)
 for (const sample of samples)

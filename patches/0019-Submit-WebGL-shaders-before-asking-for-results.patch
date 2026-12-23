@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 19:55:00 +0100
+Subject: [PATCH] Submit WebGL shaders before asking for results
+
+Asking for a compile or link status waits for the browser's GPU process. Submit all new shaders and programs
+first, so that it can compile them in parallel, and ask about shaders only if a program fails to link.
+---
+ Common/GPU/OpenGL/GLQueueRunner.cpp | 159 +++++++++++++++++-----------
+ Common/GPU/OpenGL/GLQueueRunner.h   |   1 +
+ 2 files changed, 101 insertions(+), 59 deletions(-)
+
+diff --git a/Common/GPU/OpenGL/GLQueueRunner.cpp b/Common/GPU/OpenGL/GLQueueRunner.cpp
+index 7273678eff051084d6ed96be4fbe1416bc46b0f8..0f7a0caf7ab773348af202a2d9bd65ec47a31e03 100644
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -122,6 +122,79 @@ static std::string GetInfoLog(GLuint name, Getiv getiv, GetLog getLog) {
+ 	return infoLog;
+ }
+ 
++static void SubmitShader(const GLRInitStep &step) {
++	GLuint shader = glCreateShader(step.create_shader.stage);
++	step.create_shader.shader->shader = shader;
++	const char *code = step.create_shader.code;
++	glShaderSource(shader, 1, &code, nullptr);
++	glCompileShader(shader);
++}
++
++static void SubmitProgram(const GLRInitStep &step, const Draw::DeviceCaps &caps_) {
++	GLRProgram *program = step.create_program.program;
++	program->program = glCreateProgram();
++	_assert_msg_(step.create_program.num_shaders > 0, "Can't create a program with zero shaders");
++	for (int j = 0; j < step.create_program.num_shaders; j++) {
++		_dbg_assert_msg_(step.create_program.shaders[j]->shader, "Can't create a program with a null shader");
++		glAttachShader(program->program, step.create_program.shaders[j]->shader);
++	}
++
++	for (const auto &iter : program->semantics_) {
++		glBindAttribLocation(program->program, iter.location, iter.attrib);
++	}
++
++#if !defined(USING_GLES2)
++	if (step.create_program.support_dual_source) {
++		_dbg_assert_msg_(caps_.dualSourceBlend, "ARB/EXT_blend_func_extended required for dual src blend");
++		// Dual source alpha
++		glBindFragDataLocationIndexed(program->program, 0, 0, "fragColor0");
++		glBindFragDataLocationIndexed(program->program, 0, 1, "fragColor1");
++	} else if (gl_extensions.VersionGEThan(3, 0, 0)) {
++		glBindFragDataLocation(program->program, 0, "fragColor0");
++	}
++#elif !PPSSPP_PLATFORM(IOS)
++	if (gl_extensions.GLES3 && step.create_program.support_dual_source) {
++		// For GLES2, we use gl_SecondaryFragColorEXT as fragColor1.
++		_dbg_assert_msg_(gl_extensions.EXT_blend_func_extended, "EXT_blend_func_extended required for dual src");
++		glBindFragDataLocationIndexedEXT(program->program, 0, 0, "fragColor0");
++		glBindFragDataLocationIndexedEXT(program->program, 0, 1, "fragColor1");
++	}
++#endif
++	glLinkProgram(program->program);
++}
++
++void GLQueueRunner::CheckShader(GLRShader *shader, const char *code) {
++	GLint success = 0;
++	glGetShaderiv(shader->shader, GL_COMPILE_STATUS, &success);
++	if (!success) {
++		GLint stage = 0;
++		glGetShaderiv(shader->shader, GL_SHADER_TYPE, &stage);
++		std::string infoLog = GetInfoLog(shader->shader, glGetShaderiv, glGetShaderInfoLog);
++		std::string errorString = StringFromFormat(
++			"Error in shader compilation for: %s\n"
++			"Info log: %s\n"
++			"Shader source:\n%s\n//END\n\n",
++			shader->desc.c_str(),
++			infoLog.c_str(),
++			LineNumberString(code).c_str());
++		std::vector<std::string_view> lines;
++		SplitString(errorString, '\n', lines);
++		for (const auto &line : lines) {
++			ERROR_LOG(Log::G3D, "%.*s", (int)line.size(), line.data());
++		}
++		if (errorCallback_) {
++			std::string desc = StringFromFormat("Shader compilation failed: %s", stage == GL_VERTEX_SHADER ? "vertex" : "fragment");
++			errorCallback_(desc.c_str(), errorString.c_str(), errorCallbackUserData_);
++		}
++		Reporting::ReportMessage("Error in shader compilation: info: %s\n%s\n%s", infoLog.c_str(), shader->desc.c_str(), (const char *)code);
++#ifdef SHADERLOG
++		OutputDebugStringUTF8(infoLog.c_str());
++#endif
++		shader->failed = true;
++		shader->error = infoLog;  // Hm, we never use this.
++	}
++}
++
+ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun) {
+ 	if (dryRun) {
+ 		// Steps that will never run (left over at shutdown): only free what they own.
+@@ -174,6 +247,20 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 	GLuint boundTexture = (GLuint)-1;
+ 	bool allocatedTextures = false;
+ 
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	// In WebGL, asking for a result waits until the browser's GPU process has it. It compiles in parallel, so submit
++	// everything before asking, and ask about shaders only if a program fails.
++	const bool submitAhead = true;
++	for (size_t i = 0; i < steps.size(); i++) {
++		if (steps[i].stepType == GLRInitStepType::CREATE_SHADER)
++			SubmitShader(steps[i]);
++		else if (steps[i].stepType == GLRInitStepType::CREATE_PROGRAM)
++			SubmitProgram(steps[i], caps_);
++	}
++#else
++	const bool submitAhead = false;
++#endif
++
+ 	for (size_t i = 0; i < steps.size(); i++) {
+ 		const GLRInitStep &step = steps[i];
+ 		switch (step.stepType) {
+@@ -209,41 +296,22 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 		{
+ 			CHECK_GL_ERROR_IF_DEBUG();
+ 			GLRProgram *program = step.create_program.program;
+-			program->program = glCreateProgram();
+-			_assert_msg_(step.create_program.num_shaders > 0, "Can't create a program with zero shaders");
++			if (!submitAhead)
++				SubmitProgram(step, caps_);
+ 			bool anyFailed = false;
+-			for (int j = 0; j < step.create_program.num_shaders; j++) {
+-				_dbg_assert_msg_(step.create_program.shaders[j]->shader, "Can't create a program with a null shader");
++			for (int j = 0; j < step.create_program.num_shaders; j++)
+ 				anyFailed = anyFailed || step.create_program.shaders[j]->failed;
+-				glAttachShader(program->program, step.create_program.shaders[j]->shader);
+-			}
+-
+-			for (const auto &iter : program->semantics_) {
+-				glBindAttribLocation(program->program, iter.location, iter.attrib);
+-			}
+-
+-#if !defined(USING_GLES2)
+-			if (step.create_program.support_dual_source) {
+-				_dbg_assert_msg_(caps_.dualSourceBlend, "ARB/EXT_blend_func_extended required for dual src blend");
+-				// Dual source alpha
+-				glBindFragDataLocationIndexed(program->program, 0, 0, "fragColor0");
+-				glBindFragDataLocationIndexed(program->program, 0, 1, "fragColor1");
+-			} else if (gl_extensions.VersionGEThan(3, 0, 0)) {
+-				glBindFragDataLocation(program->program, 0, "fragColor0");
+-			}
+-#elif !PPSSPP_PLATFORM(IOS)
+-			if (gl_extensions.GLES3 && step.create_program.support_dual_source) {
+-				// For GLES2, we use gl_SecondaryFragColorEXT as fragColor1.
+-				_dbg_assert_msg_(gl_extensions.EXT_blend_func_extended, "EXT_blend_func_extended required for dual src");
+-				glBindFragDataLocationIndexedEXT(program->program, 0, 0, "fragColor0");
+-				glBindFragDataLocationIndexedEXT(program->program, 0, 1, "fragColor1");
+-			}
+-#endif
+-			glLinkProgram(program->program);
+ 
+ 			GLint linkStatus = GL_FALSE;
+ 			glGetProgramiv(program->program, GL_LINK_STATUS, &linkStatus);
+ 			if (linkStatus != GL_TRUE) {
++				for (int j = 0; submitAhead && j < step.create_program.num_shaders; j++) {
++					GLRShader *shader = step.create_program.shaders[j];
++					if (!shader->failed) {
++						CheckShader(shader, shader->code.c_str());
++						anyFailed = anyFailed || shader->failed;
++					}
++				}
+ 				std::string infoLog = GetInfoLog(program->program, glGetProgramiv, glGetProgramInfoLog);
+ 
+ 				// TODO: Could be other than vs/fs.  Also, we're assuming order here...
+@@ -306,37 +374,10 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 		case GLRInitStepType::CREATE_SHADER:
+ 		{
+ 			CHECK_GL_ERROR_IF_DEBUG();
+-			GLuint shader = glCreateShader(step.create_shader.stage);
+-			step.create_shader.shader->shader = shader;
+ 			const char *code = step.create_shader.code;
+-			glShaderSource(shader, 1, &code, nullptr);
+-			glCompileShader(shader);
+-			GLint success = 0;
+-			glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+-			if (!success) {
+-				std::string infoLog = GetInfoLog(shader, glGetShaderiv, glGetShaderInfoLog);
+-				std::string errorString = StringFromFormat(
+-					"Error in shader compilation for: %s\n"
+-					"Info log: %s\n"
+-					"Shader source:\n%s\n//END\n\n",
+-					step.create_shader.shader->desc.c_str(),
+-					infoLog.c_str(),
+-					LineNumberString(code).c_str());
+-				std::vector<std::string_view> lines;
+-				SplitString(errorString, '\n', lines);
+-				for (const auto &line : lines) {
+-					ERROR_LOG(Log::G3D, "%.*s", (int)line.size(), line.data());
+-				}
+-				if (errorCallback_) {
+-					std::string desc = StringFromFormat("Shader compilation failed: %s", step.create_shader.stage == GL_VERTEX_SHADER ? "vertex" : "fragment");
+-					errorCallback_(desc.c_str(), errorString.c_str(), errorCallbackUserData_);
+-				}
+-				Reporting::ReportMessage("Error in shader compilation: info: %s\n%s\n%s", infoLog.c_str(), step.create_shader.shader->desc.c_str(), (const char *)code);
+-#ifdef SHADERLOG
+-				OutputDebugStringUTF8(infoLog.c_str());
+-#endif
+-				step.create_shader.shader->failed = true;
+-				step.create_shader.shader->error = infoLog;  // Hm, we never use this.
++			if (!submitAhead) {
++				SubmitShader(step);
++				CheckShader(step.create_shader.shader, code);
+ 			}
+ 			// Before we throw away the code, attach it to the shader for debugging.
+ 			step.create_shader.shader->code = code;
+diff --git a/Common/GPU/OpenGL/GLQueueRunner.h b/Common/GPU/OpenGL/GLQueueRunner.h
+index ee986319dd59d55fb3ad54d0217a1898c1df2a8c..9bf2e1ad72b8951f073f6f563f80961a551da7f0 100644
+--- a/Common/GPU/OpenGL/GLQueueRunner.h
++++ b/Common/GPU/OpenGL/GLQueueRunner.h
+@@ -392,6 +392,7 @@ class GLQueueRunner {
+ 
+ private:
+ 	void InitCreateFramebuffer(const GLRInitStep &step);
++	void CheckShader(GLRShader *shader, const char *code);
+ 
+ 	void PerformBindFramebufferAsRenderTarget(const GLRStep &pass);
+ 	void PerformRenderPass(const GLRStep &pass, bool first, bool last, GLQueueProfileContext &profile);

@@ -41,7 +41,7 @@ The first demanding commercial game measured. It runs from start to the first fi
 | CPU, memory and sound, JIT against IR interpreter | equal for 62 s |
 | 8 pictures against native PPSSPP | 3 identical, at most 0.14% of pixels differ slightly in the others |
 | Sound against native PPSSPP | at most 1/32768 apart |
-| Real time, 64 s, 2x, with rewind | 100.0% speed, 2 short sound gaps while loading |
+| Real time, 64 s, 2x, with rewind | 100.0% speed, 2 short sound gaps while loading, [fixed since](p9-sound-gaps.md) |
 | Without a speed limit, in the fight | about 360 ms per emulated second at 2x |
 
 In a profile of the fight, 56% of the emulation thread is JIT code, and drawing commands take only about 50 ms per emulated second.

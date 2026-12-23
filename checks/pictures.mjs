@@ -1,6 +1,6 @@
 // Compare pictures and sound in Chrome with native PPSSPP at the same emulated moments.
 // A graphics dump (.ppdmp) is a recorded frame: lab/dumps.mjs makes them.
-//   node checks/pictures.mjs [--at 2.5,10] [--press list|@file] [--realtime] [--save dir] [program ...]
+//   node checks/pictures.mjs [--at 2.5,10] [--press list|@file] [--realtime] [--save dir] [--build dir] [program ...]
 // Needs build/web and build/native-gl. Native OpenGL is the reference. --press takes the format of
 // headless --press: SECONDS:BUTTONS:DURATION,... Both PSPs are switched on at the same date, because
 // games use it for random numbers.
@@ -30,6 +30,7 @@ const { values, positionals } = parseArgs({
     press: { type: 'string', default: '' },
     realtime: { type: 'boolean', default: false }, // Keep the speed limit, as for a player
     save: { type: 'string' },
+    build: { type: 'string' }, // Another folder than build/web
   },
 })
 const files = positionals.length ? positionals.map((name) => resolve(name)) : defaults
@@ -185,7 +186,7 @@ async function check(browser, url, file) {
   }
 }
 
-const site = await serve()
+const site = await serve({ builds: values.build ? { b: resolve(values.build) } : {} })
 const browser = await chromium.launch({
   channel: 'chrome',
   args: ['--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
@@ -194,7 +195,7 @@ const results = []
 try {
   const queue = [...files]
   const work = async () => {
-    while (queue.length) results.push(await check(browser, site.url, queue.shift()))
+    while (queue.length) results.push(await check(browser, site.url + (values.build ? 'b/' : ''), queue.shift()))
   }
   await Promise.all(Array.from({ length: Math.min(3, Math.ceil(cpus().length / 4)) }, work))
 } finally {

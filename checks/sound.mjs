@@ -56,7 +56,7 @@ async function play({ clock = 1, burst = 735, rate = 44100, seconds = 30, stallA
   let clicks = 0
   for (let i = 1; i < output.length; i++) if (Math.abs(output[i] - output[i - 1]) > steepest) clicks++
   const settled = output.slice(-rate)
-  return { gaps: stats[7], clicks, dropped, most, peak: Math.max(...settled.map(Math.abs)) }
+  return { gaps: stats[7], repeatedMs: stats[19], clicks, dropped, most, peak: Math.max(...settled.map(Math.abs)) }
 }
 
 const cases = {
@@ -72,12 +72,22 @@ for (const [name, options] of Object.entries(cases)) {
   assert.equal(result.gaps, 0, name)
   assert.equal(result.clicks, 0, name)
   assert.equal(result.dropped, 0, name)
+  // Large bursts empty the queue. Repeating once makes enough room.
+  assert(result.repeatedMs <= (options.burst ? 20 : 0), name)
   assert(Math.abs(result.peak - 16000 / 32768) < 0.005, name)
 }
-const stall = await play({ stallAt: 10, stallMs: 100 })
-console.log('emulator stalls 100 ms'.padEnd(26), JSON.stringify(stall))
+for (const [stallMs, rate] of [[30, 44100], [50, 44100], [50, 48000], [80, 48000]]) {
+  const late = await play({ stallAt: 10, stallMs, rate })
+  console.log(`emulator stalls ${stallMs} ms`.padEnd(26), JSON.stringify(late))
+  assert.equal(late.gaps, 0, 'hidden')
+  assert.equal(late.clicks, 0, 'hidden without a click')
+  assert(stallMs < 40 || late.repeatedMs > 0)
+}
+const stall = await play({ stallAt: 10, stallMs: 300 })
+console.log('emulator stalls 300 ms'.padEnd(26), JSON.stringify(stall))
 assert.equal(stall.gaps, 1)
 const pause = await play({ pauseAt: 10 })
 console.log('paused for a second'.padEnd(26), JSON.stringify(pause))
 assert.equal(pause.gaps, 0)
+assert.equal(pause.repeatedMs, 0)
 console.log('PASS')
