@@ -58,6 +58,7 @@ h1 {
 }
 #screen,
 #welcome,
+#loading,
 #drop {
   position: absolute;
   inset: 0;
@@ -68,6 +69,7 @@ h1 {
   outline: none;
 }
 #welcome,
+#loading,
 #drop {
   display: flex;
   flex-direction: column;
@@ -76,6 +78,15 @@ h1 {
 }
 #welcome {
   background: radial-gradient(ellipse at 50% 120%, #1d4a5a, #0c1626 70%);
+}
+progress {
+  width: min(300px, 60%);
+  margin-top: 14px;
+  accent-color: var(--accent);
+}
+#loading p {
+  margin: 0;
+  font-size: 14px;
 }
 #welcome p {
   margin: 16px 0 0;
