@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 09:42:46 +0100
+Subject: [PATCH] Back the whole masked PSP address space without mmap
+
+---
+ Common/MemArenaPosix.cpp | 12 ++++++++++--
+ Common/MemoryUtil.cpp    |  2 +-
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/Common/MemArenaPosix.cpp b/Common/MemArenaPosix.cpp
+index 8db293a86b4e1c68dea610ad8b057565a81db956..11c1cf8db7281828ee5033f36f525b394b321564 100644
+--- a/Common/MemArenaPosix.cpp
++++ b/Common/MemArenaPosix.cpp
+@@ -19,6 +19,7 @@
+ 
+ #if !defined(_WIN32) && !defined(ANDROID) && !defined(__APPLE__) && !PPSSPP_PLATFORM(SWITCH)
+ 
++#include <cstdlib>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -115,6 +116,10 @@ void MemArena::ReleaseSpace() {
+ 		reserved_mem = nullptr;
+ 		reserved_size = 0;
+ 	}
++#else
++	std::free(reserved_mem);
++	reserved_mem = nullptr;
++	reserved_size = 0;
+ #endif
+ }
+ 
+@@ -174,8 +179,11 @@ u8* MemArena::Find4GBBase() {
+ 		return hardcoded_ptr;
+ 	}
+ #elif defined(NO_MMAP)
+-    void* base = std::malloc(0x0A000000);
+-    return static_cast<u8*>(base);
++	// Masked addresses (MEMVIEW32_MASK) reach anywhere in 256 MB, plus the size of the widest access at the end.
++	// Zeroed, like fresh mmap pages.
++	reserved_size = 0x10000000 + 64;
++	reserved_mem = std::calloc(1, reserved_size);
++	return static_cast<u8 *>(reserved_mem);
+ #else
+ 	// Keep the range reserved and map the views over it, so nothing else can be allocated in the gaps
+ 	// between them, or where a view is about to go (see MemArenaAndroid.cpp).
+diff --git a/Common/MemoryUtil.cpp b/Common/MemoryUtil.cpp
+index f97979cab582d584f8fd13653ab2058323b7d7a8..897d96c868600f1b5886df5cec738e464033569f 100644
+--- a/Common/MemoryUtil.cpp
++++ b/Common/MemoryUtil.cpp
+@@ -343,7 +343,7 @@ bool CommitMemoryPages(void *ptr, size_t size) {
+ 		ERROR_LOG(Log::MemMap, "CommitMemoryPages failed!\n%s", GetLastErrorMsg().c_str());
+ 		return false;
+ 	}
+-#else
++#elif !PPSSPP_PLATFORM(EMSCRIPTEN)  // No page protection there, and mmap commits everything.
+ 	if (mprotect((void *)start, end - start, PROT_READ | PROT_WRITE) != 0) {
+ 		ERROR_LOG(Log::MemMap, "CommitMemoryPages failed (%p)! errno=%d (%s)", (void *)start, errno, strerror(errno));
+ 		return false;

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 09:42:46 +0100
+Subject: [PATCH] Use timegm on Emscripten, which ignores runtime TZ changes
+
+---
+ Core/HLE/sceRtc.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/Core/HLE/sceRtc.cpp b/Core/HLE/sceRtc.cpp
+index 8b0487d44a8dceb68f1a9785d3623ad62185e43e..35a6f20c3b29ef43089891d8cf5b9275aa63c5a8 100644
+--- a/Core/HLE/sceRtc.cpp
++++ b/Core/HLE/sceRtc.cpp
+@@ -116,6 +116,17 @@ time_t rtc_timegm(struct tm *tm)
+ 
+ #elif (defined(__GLIBC__) && !defined(__ANDROID__))
+ #define rtc_timegm timegm
++#elif PPSSPP_PLATFORM(EMSCRIPTEN)
++
++// Emscripten takes the time zone from JavaScript, so changing TZ as below has no effect.
++// Its timegm() also leaves out-of-range fields as they are, and callers need them normalized.
++static time_t rtc_timegm(struct tm *tm)
++{
++	time_t ret = timegm(tm);
++	gmtime_r(&ret, tm);
++	return ret;
++}
++
+ #else
+ 
+ static time_t rtc_timegm(struct tm *tm)

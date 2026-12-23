@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 09:42:47 +0100
+Subject: [PATCH] Find the assets next to the script under Node
+
+---
+ headless/Headless.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/headless/Headless.cpp b/headless/Headless.cpp
+index 1853ea92c7a1f18c3b5edbd91fb3cf77928f782d..e6326f95370c584520608aaa97c2299f6390f8e4 100644
+--- a/headless/Headless.cpp
++++ b/headless/Headless.cpp
+@@ -1737,9 +1737,9 @@ int main(int argc, const char* argv[]) {
+ 		coreParameter.fpsLimit = FPSLimit::CUSTOM1;
+ 	}
+ 
+-#if PPSSPP_PLATFORM(IOS)
++#if PPSSPP_PLATFORM(IOS) || PPSSPP_PLATFORM(EMSCRIPTEN)
+ 	// GetExeDirectory() knows nothing on iOS, but argv[0] is the executable inside the .app,
+-	// next to the bundled assets.
++	// next to the bundled assets. The same goes for the script under Node.
+ 	Path exePath = Path(std::string(argv[0])).NavigateUp();
+ #else
+ 	Path exePath = File::GetExeDirectory();

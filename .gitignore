@@ -1,0 +1,10 @@
+.tools/
+build/
+private/
+.DS_Store
+__pycache__/
+*.iso
+*.ISO
+*.cso
+*.CSO
+*.chd

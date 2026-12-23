@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 09:42:46 +0100
+Subject: [PATCH] Add WebAssembly as a platform and 32-bit architecture
+
+---
+ CMakeLists.txt                   | 23 +++++++++++++++++++++--
+ Common/CommonFuncs.h             |  3 +++
+ Common/TimeUtil.cpp              |  9 +++++----
+ Core/Instance.cpp                | 16 ++++++++--------
+ GPU/Common/VertexDecoderCommon.h |  1 +
+ ext/CMakeLists.txt               |  8 ++++----
+ ppsspp_config.h                  |  8 +++++++-
+ 7 files changed, 49 insertions(+), 19 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 773b7c904314f3571a7b03dd29b96f647e12ab2d..02c7fe5c5ce6c49d9e1f8718c33b40a96944824b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,8 +99,18 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Android")
+ 	set(ANDROID ON)
+ endif()
+ 
++if(EMSCRIPTEN)
++	# Every object needs these for shared memory, SIMD and exceptions to link together.
++	add_compile_options(-pthread -msimd128 -fwasm-exceptions)
++	add_link_options(-pthread -msimd128 -fwasm-exceptions)
++	set(X86_DEVICE OFF)
++	set(USING_GLES2 ON)
++	set(USING_EGL OFF)
++	set(HTTPS_NOT_AVAILABLE ON)
++endif()
++
+ # We only support Vulkan on Unix, macOS (by MoltenVK), Android and Windows.
+-if(ANDROID OR WIN32 OR (UNIX AND NOT ARM_NO_VULKAN))
++if((ANDROID OR WIN32 OR (UNIX AND NOT ARM_NO_VULKAN)) AND NOT EMSCRIPTEN)
+ 	set(VULKAN ON)
+ endif()
+ 
+@@ -316,7 +326,7 @@ endif()
+ # APIs on Android, NSURLSession on macOS, and libcurl elsewhere.
+ if(WIN32 OR ANDROID OR (APPLE AND NOT IOS))
+ 	# Nothing to do, these need no external library.
+-elseif(UNIX AND NOT APPLE AND NOT LIBRETRO)
++elseif(UNIX AND NOT APPLE AND NOT LIBRETRO AND NOT EMSCRIPTEN)
+ 	# We only need the curl headers at build time - libcurl itself is loaded with dlopen
+ 	# (see ext/naett-lib/src/naett_curl.h), so it stays optional at runtime and a build made
+ 	# here still starts on a machine without it, just without HTTPS.
+@@ -1415,6 +1425,15 @@ if(HEADLESS)
+ 	setup_target_project(PPSSPPHeadless headless)
+ endif()
+ 
++if(EMSCRIPTEN)
++	# Command line programs under Node: main() runs on a worker, so it can block, and the files are the host's.
++	set(NODE_PROGRAM_LINK_OPTIONS -sENVIRONMENT=node,worker -sNODERAWFS=1 -sPROXY_TO_PTHREAD=1 -sEXIT_RUNTIME=1
++		-sINITIAL_MEMORY=1073741824 -sSTACK_SIZE=4194304 -sDEFAULT_PTHREAD_STACK_SIZE=2097152)
++	if(HEADLESS)
++		target_link_options(PPSSPPHeadless PRIVATE ${NODE_PROGRAM_LINK_OPTIONS})
++	endif()
++endif()
++
+ if(UNITTEST)
+ 	add_executable(PPSSPPUnitTest
+ 		unittest/UnitTest.cpp
+diff --git a/Common/CommonFuncs.h b/Common/CommonFuncs.h
+index f526dac0d74280fd92f42d0379c7842d090ed0a7..a172a5350ed4e3ccb7b29e9fb500f1532ccda613 100644
+--- a/Common/CommonFuncs.h
++++ b/Common/CommonFuncs.h
+@@ -32,6 +32,9 @@
+ 
+ #if (PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)) && !defined(__EMSCRIPTEN__)
+ #define Crash() {asm ("int $3");}
++#elif PPSSPP_PLATFORM(EMSCRIPTEN)
++#include <stdlib.h>
++#define Crash() {abort();}
+ #elif PPSSPP_PLATFORM(SWITCH)
+ // TODO: Implement Crash() for Switch, lets not use breakpoint for the time being
+ #define Crash() {*((volatile u32 *)0x0) = 0xDEADC0DE;}
+diff --git a/Common/TimeUtil.cpp b/Common/TimeUtil.cpp
+index f47de58279983f30adfb37f4bbeeec901af26922..55513d4c21ae014113a5e224582047ec7bbc9865 100644
+--- a/Common/TimeUtil.cpp
++++ b/Common/TimeUtil.cpp
+@@ -15,6 +15,7 @@
+ 
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
+ #endif // __EMSCRIPTEN__
+ 
+ #ifdef _WIN32
+@@ -301,7 +302,7 @@ void sleep_ms(int ms, const char *reason) {
+ #elif PPSSPP_PLATFORM(SWITCH)
+ 	svcSleepThread(ms * 1000000);
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(ms);
++	emscripten_thread_sleep(ms);
+ #else
+ 	usleep(ms * 1000);
+ #endif
+@@ -321,7 +322,7 @@ void sleep_us(int us, const char *reason) {
+ #elif defined(HAVE_LIBNX)
+ 	svcSleepThread(us * 1000);
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(us / 1000);
++	emscripten_thread_sleep(us / 1000.0);
+ #else
+ 	usleep(us);
+ #endif
+@@ -381,7 +382,7 @@ void sleep_precise(double seconds, const char *reason) {
+ #elif defined(HAVE_LIBNX)
+ 	svcSleepThread((int64_t)(seconds * 1000000000.0));
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(seconds * 1000.0);
++	emscripten_thread_sleep(seconds * 1000.0);
+ #else
+ 	usleep(seconds * 1000000.0);
+ #endif
+@@ -410,7 +411,7 @@ void sleep_approx(double seconds, const char *reason) {
+ #elif defined(HAVE_LIBNX)
+ 	svcSleepThread((int64_t)(seconds * 1000000000.0));
+ #elif defined(__EMSCRIPTEN__)
+-	emscripten_sleep(seconds * 1000.0);
++	emscripten_thread_sleep(seconds * 1000.0);
+ #else
+ 	usleep(seconds * 1000000.0);
+ #endif
+diff --git a/Core/Instance.cpp b/Core/Instance.cpp
+index 67d2586a9ab24fb08341266233a277f08cbb382d..f41ec6782426e37cf36c99d957e5764399e3ca2c 100644
+--- a/Core/Instance.cpp
++++ b/Core/Instance.cpp
+@@ -18,7 +18,7 @@
+ #include "ppsspp_config.h"
+ #include "Core/Instance.h"
+ 
+-#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH)
++#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH) && !PPSSPP_PLATFORM(EMSCRIPTEN)
+ #include <unistd.h>
+ #include <sys/types.h>
+ #include <sys/mman.h>
+@@ -56,7 +56,7 @@ static int hIDMapFile = -1;
+ static long BUF_SIZE = 4096;
+ #endif
+ 
+-#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH)
++#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH) && !PPSSPP_PLATFORM(EMSCRIPTEN)
+ #if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
+ // flock() on shm fails with ENOTSUP on Darwin.
+ static sem_t *counterLock = SEM_FAILED;
+@@ -100,7 +100,7 @@ struct InstanceInfo {
+ 	int32_t pids[MAX_INSTANCE_IDS];
+ };
+ 
+-#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH)
++#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH) && !PPSSPP_PLATFORM(EMSCRIPTEN)
+ #define HAS_INSTANCE_PIDS 1
+ #else
+ #define HAS_INSTANCE_PIDS 0
+@@ -157,7 +157,7 @@ static bool UpdateInstanceCounter(void (*callback)(volatile InstanceInfo *)) {
+ 	UnmapViewOfFile(buf);
+ 
+ 	return result;
+-#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH)
++#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH) || PPSSPP_PLATFORM(EMSCRIPTEN)
+ 	// TODO: replace shm_open & shm_unlink with ashmem or android-shmem
+ 	return false;
+ #else
+@@ -224,7 +224,7 @@ void InitInstanceCounter() {
+ 		PPSSPP_ID = 1;
+ 		return;
+ 	}
+-#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH)
++#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH) || PPSSPP_PLATFORM(EMSCRIPTEN)
+ 	// TODO : replace shm_open & shm_unlink with ashmem or android-shmem
+ #else
+ 	// Create shared memory object
+@@ -303,7 +303,7 @@ void ShutdownInstanceCounter() {
+ 		CloseHandle(mapLock);
+ 		mapLock = nullptr;
+ 	}
+-#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH)
++#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH) || PPSSPP_PLATFORM(EMSCRIPTEN)
+ 	// Do nothing
+ #else
+ 	if (hIDMapFile >= 0) {
+@@ -355,7 +355,7 @@ bool InitInstanceSync(const std::string &path, int index, int count) {
+ 	if (syncMapping) {
+ 		mem = MapViewOfFile(syncMapping, FILE_MAP_ALL_ACCESS, 0, 0, INSTANCE_SYNC_FILE_SIZE);
+ 	}
+-#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH)
++#elif PPSSPP_PLATFORM(ANDROID) || defined(__LIBRETRO__) || PPSSPP_PLATFORM(SWITCH) || PPSSPP_PLATFORM(EMSCRIPTEN)
+ 	// Not needed there: the instances run on a desktop.
+ #else
+ 	int fd = open(path.c_str(), O_RDWR);
+@@ -392,7 +392,7 @@ void ShutdownInstanceSync() {
+ 		syncSlots[syncIndex - 1].store(SYNC_LEFT);
+ #if PPSSPP_PLATFORM(WINDOWS)
+ 		UnmapViewOfFile(syncSlots);
+-#elif !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH)
++#elif !PPSSPP_PLATFORM(ANDROID) && !defined(__LIBRETRO__) && !PPSSPP_PLATFORM(SWITCH) && !PPSSPP_PLATFORM(EMSCRIPTEN)
+ 		munmap(syncSlots, INSTANCE_SYNC_FILE_SIZE);
+ #endif
+ 		syncSlots = nullptr;
+diff --git a/GPU/Common/VertexDecoderCommon.h b/GPU/Common/VertexDecoderCommon.h
+index 37bad8091faacf0a10737f12af9c6c7c10e0b90f..4296e8ae312354edf1927c52d53c76737deed6a8 100644
+--- a/GPU/Common/VertexDecoderCommon.h
++++ b/GPU/Common/VertexDecoderCommon.h
+@@ -488,5 +488,6 @@ class VertexDecoderJitCache {
+ 	}
+ 	void Clear() {}
+ 	bool IsInSpace(const u8 *ptr) const { return false; }
++	size_t GetSpaceLeft() const { return 0; }
+ };
+ #endif
+diff --git a/ext/CMakeLists.txt b/ext/CMakeLists.txt
+index 3f3c2a70aefa4f30ce01208a28e94fd27e1e6d9e..fc74ce76c54231ea55c735ed10c6eabcbb31c5c5 100644
+--- a/ext/CMakeLists.txt
++++ b/ext/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ set(ARMIPS_REGEXP OFF CACHE BOOL "" FORCE)
+ set(ARMIPS_LIBRARY_ONLY ON CACHE BOOL "" FORCE)
+-if(WIN32 OR USE_LIBNX)
+-	# ghc::filesystem doesn't know the Switch.
++if(WIN32 OR USE_LIBNX OR EMSCRIPTEN)
++	# ghc::filesystem doesn't know the Switch or Emscripten.
+ 	set(ARMIPS_USE_STD_FILESYSTEM ON CACHE BOOL "" FORCE)
+ endif()
+ 
+@@ -91,7 +91,7 @@ if(WIN32)
+ 	)
+ endif()
+ 
+-if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX)
++if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX OR EMSCRIPTEN)
+ 	list(APPEND aemu_postoffice_client_obj
+ 		aemu_postoffice/client/sock_impl_linux.c
+ 	)
+@@ -117,7 +117,7 @@ if(WIN32)
+ 	)
+ endif()
+ 
+-if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX)
++if(LINUX OR ANDROID OR MACOSX OR IOS OR BSD OR USE_LIBNX OR EMSCRIPTEN)
+ 	list(APPEND aemu_postoffice_server_obj
+ 		aemu_postoffice/server_cpp/native_socket_linux.cpp
+ 	)
+diff --git a/ppsspp_config.h b/ppsspp_config.h
+index 61b733c160e6ab430e4be6ff6fb241abfc40e99e..acf15bf8a11a73c0274ed879f356cd663c281875 100644
+--- a/ppsspp_config.h
++++ b/ppsspp_config.h
+@@ -8,7 +8,11 @@
+ #define PPSSPP_API(PPSSPP_FEATURE) (PPSSPP_API_##PPSSPP_FEATURE)
+ 
+ // ARCH defines
+-#if defined(_M_IX86) || defined(__i386__) || defined (__EMSCRIPTEN__)
++#if defined(__EMSCRIPTEN__)
++    // WebAssembly is an architecture of its own, not x86: no emulated SSE paths.
++    #define PPSSPP_ARCH_WASM 1
++    #define PPSSPP_ARCH_32BIT 1
++#elif defined(_M_IX86) || defined(__i386__)
+     #define PPSSPP_ARCH_X86 1
+     #define PPSSPP_ARCH_32BIT 1
+     #define PPSSPP_ARCH_SSE2 1
+@@ -115,6 +119,8 @@
+     #else
+         #error "Unknown Apple platform"
+     #endif
++#elif defined(__EMSCRIPTEN__)
++    #define PPSSPP_PLATFORM_EMSCRIPTEN 1
+ #elif defined(__SWITCH__)
+     #define PPSSPP_PLATFORM_SWITCH 1
+ #elif defined(__ANDROID__)
