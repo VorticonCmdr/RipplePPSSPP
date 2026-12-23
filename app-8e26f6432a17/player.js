@@ -87,7 +87,7 @@ function readStats() {
 }
 
 function coreUrl() {
-  const url = new URL(query.get('core') || './app-9d16fe38c60e/core.js', location.href)
+  const url = new URL(query.get('core') || './app-8e26f6432a17/core.js', location.href)
   if (url.origin !== location.origin) throw Error('The core must come from the same origin.')
   return url
 }
@@ -148,6 +148,11 @@ function receive({ data }) {
       status(program, 'on')
       $('pause').disabled = !input
       updatePause()
+      break
+    case 'font': // One of the two large ones, on first use. The game waits for it.
+      if (phase === 'error') break
+      if (data.state === 'failed') showError('A PSP font could not be downloaded, so some text may be missing. Check your connection, then open the game again.')
+      else status(data.state === 'loading' ? 'Downloading a PSP font for this game' : phase === 'started' ? program : `Starting ${program}`, phase === 'started' ? 'on' : undefined)
       break
     case 'log': {
       const line = String(data.line).slice(0, 2000)
