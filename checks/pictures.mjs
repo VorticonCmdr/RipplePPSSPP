@@ -1,7 +1,9 @@
-// Compare the picture in Chrome with native PPSSPP, pixel by pixel, at the same emulated moment.
-//   node checks/pictures.mjs [--at 2.5] [--save dir] [program ...]
-// Needs build/web and build/native-gl. Native OpenGL is the reference. The native software renderer
-// is reported too, because it shows how much two correct renderers differ.
+// Compare pictures and sound in Chrome with native PPSSPP at the same emulated moments.
+//   node checks/pictures.mjs [--at 2.5,10] [--press list|@file] [--save dir] [program ...]
+// Needs build/web and build/native-gl. Native OpenGL is the reference. --press takes the format of
+// headless --press: SECONDS:BUTTONS:DURATION,... Both PSPs are switched on at the same date, because
+// games use it for random numbers. Chrome runs at normal speed: without the limit, PPSSPP emulates several
+// frames between two chances to take a picture.
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { cpus, tmpdir } from 'node:os'
@@ -15,96 +17,170 @@ const demos = join(root, 'vendor/ppsspp/pspautotests/demos')
 const headless = join(root, 'build/native-gl/PPSSPPHeadless')
 const defaults = `cube.pbp cubevfpu.prx envmap.pbp lights.pbp blend.pbp morphskin.pbp reflection.pbp
   shadowprojection.elf splinesurface.pbp rendertarget.elf 3dstudio.prx text.pbp clut.pbp
-  sprite.pbp celshading.pbp`.split(/\s+/).map((name) => join(demos, name))
-// A channel may differ by this much before a pixel counts as different.
-const tolerance = 8
+  sprite.pbp celshading.pbp polyphonic.elf`.split(/\s+/).map((name) => join(demos, name))
+const tolerance = 8 // A channel may differ by this much before a pixel counts as different.
 const maxShare = 0.005
+const clock = 1798018985 // Unix time, 2026-12-23
+const maxSoundStep = 1 // Out of 32768. Decoded music is rounded differently on other processors.
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { at: { type: 'string', default: '2.5' }, save: { type: 'string' } },
+  options: {
+    at: { type: 'string', default: '2.5' },
+    press: { type: 'string', default: '' },
+    save: { type: 'string' },
+  },
 })
 const files = positionals.length ? positionals.map((name) => resolve(name)) : defaults
-const at = Number(values.at)
-if (!(at > 0)) throw Error('--at must be a positive number of emulated seconds')
+const times = values.at.split(',').map(Number)
+if (times.some((time, i) => !(time > (times[i - 1] ?? 0)))) throw Error('--at needs rising times in emulated seconds.')
+const presses = values.press.startsWith('@') ? (await readFile(values.press.slice(1), 'utf8')).trim() : values.press
+const end = times.at(-1)
+// Emulation may start slowly, and the machine may be busy.
+const limit = (end * 2 + 40) * 1000
 
 const run = promisify(execFile)
 const temporary = await mkdtemp(join(tmpdir(), 'ripple-pictures-'))
+const clockLibrary = join(temporary, 'clock.dylib')
+await run('cc', ['-dynamiclib', '-O1', '-o', clockLibrary, join(root, 'checks/fixtures/clock.c')])
 if (values.save) await mkdir(values.save, { recursive: true })
 
-async function native(file, graphics) {
+async function native(file) {
   const folder = await mkdtemp(join(temporary, 'native-'))
-  const png = join(folder, 'picture.png')
-  // A demo that ends by timeout exits with an error, so only the picture counts.
-  await run(headless, [`--graphics=${graphics}`, '--cpu=ir', `--memstick=${folder}`, `--screenshot-at=${at}:${png}`,
-    `--timeout-emulated=${at + 0.3}`, '--timeout-wall=40', file], { timeout: 45000 }).catch(() => {})
-  return (await readFile(png)).toString('base64')
+  const picture = (time) => join(folder, `${time}.png`)
+  // Each run needs a memory stick of its own: what one creates changes what the game does in the other.
+  const run_ = (memstick, extra) =>
+    // A demo that is stopped by a time limit exits with an error, so only its files count.
+    run(headless, ['--graphics=opengl', '--cpu=ir', `--memstick=${join(folder, memstick)}`, ...extra,
+      ...(presses ? [`--press=${presses}`] : []), `--timeout-wall=${limit / 1000}`, file], {
+        timeout: limit + 5000, env: { ...process.env, DYLD_INSERT_LIBRARIES: clockLibrary, RIPPLE_CLOCK: String(clock) },
+      }).catch(() => {})
+  await Promise.all([
+    run_('a', [`--screenshot-at=${times.map((time) => `${time}:${picture(time)}`).join()}`,
+      `--dump-audio=${join(folder, 'sound.wav')}`, `--timeout-emulated=${end + 0.3}`]),
+    // The stencil is saved where the run ends, and only together with a picture.
+    run_('b', [`--stencil-save=${join(folder, 'stencil')}`, `--screenshot-save=${join(folder, 'end.png')}`, `--timeout-emulated=${end}`]),
+  ])
+  const base64 = async (path) => (await readFile(path)).toString('base64')
+  return {
+    pictures: await Promise.all(times.map((time) => base64(picture(time)))),
+    sound: await base64(join(folder, 'sound.wav')),
+    stencil: await base64(join(folder, 'stencil')).catch(() => null),
+  }
 }
 
-// Runs in the page. All pictures become 480x272 RGBA.
-async function compare({ gl, software, tolerance }) {
-  const decode = async (base64) => {
-    const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + base64)).blob())
+// Runs in the page.
+async function compare({ pictures, sound, stencil, tolerance }) {
+  const decode = (base64) => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
+  const encode = async (rgba) => {
+    const canvas = new OffscreenCanvas(480, 272)
+    canvas.getContext('2d').putImageData(new ImageData(rgba, 480, 272), 0, 0)
+    const bytes = new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer())
+    return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
+  }
+  const results = []
+  for (const [i, { bgra, stride, at }] of ripple.captures.entries()) {
+    const image = await createImageBitmap(new Blob([decode(pictures[i])], { type: 'image/png' }))
     const context = new OffscreenCanvas(480, 272).getContext('2d')
     context.drawImage(image, 0, 0)
-    return context.getImageData(0, 0, 480, 272).data
+    const reference = context.getImageData(0, 0, 480, 272).data
+    const chrome = new Uint8ClampedArray(480 * 272 * 4)
+    let any = 0, share = 0, max = 0
+    for (let y = 0; y < 272; y++)
+      for (let x = 0; x < 480; x++) {
+        const from = (y * stride + x) * 4
+        const to = (y * 480 + x) * 4
+        chrome.set([bgra[from + 2], bgra[from + 1], bgra[from], 255], to)
+        const d = Math.max(...[0, 1, 2].map((c) => Math.abs(chrome[to + c] - reference[to + c])))
+        if (d) any++
+        if (d > tolerance) share++
+        if (d > max) max = d
+      }
+    results.push({
+      at, any: any / 130560, share: share / 130560, max,
+      colours: new Set(new Uint32Array(reference.buffer)).size,
+      png: await encode(chrome),
+    })
   }
-  const { bgra, stride } = ripple.capture
-  const chrome = new Uint8ClampedArray(480 * 272 * 4)
-  for (let y = 0; y < 272; y++)
-    for (let x = 0; x < 480; x++) {
-      const from = (y * stride + x) * 4
-      chrome.set([bgra[from + 2], bgra[from + 1], bgra[from], 255], (y * 480 + x) * 4)
+
+  // A WAV file with a 44-byte header. The native run goes on a little longer.
+  const wave = decode(sound)
+  const expected = new Int16Array(wave.buffer, 44, (wave.length - 44) >> 1)
+  const heard = ripple.captures.at(-1).sound
+  const length = Math.min(expected.length, heard.length)
+  let first = -1, loudest = 0, audible = 0, worst = 0
+  for (let i = 0; i < length; i++) {
+    if (heard[i] !== expected[i]) {
+      if (first < 0) first = i
+      worst = Math.max(worst, Math.abs(heard[i] - expected[i]))
     }
-  const difference = (a, b, tolerance) => {
-    let different = 0, any = 0, max = 0
-    for (let i = 0; i < a.length; i += 4) {
-      const d = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2]))
-      if (d) any++
-      if (d > tolerance) different++
-      if (d > max) max = d
+    if (expected[i]) audible++
+    loudest = Math.max(loudest, Math.abs(expected[i]))
+  }
+
+  let mask = null
+  if (stencil) {
+    // Two u32 for the size, then a byte per pixel from the top.
+    const bytes = decode(stencil)
+    const [width, height] = new Uint32Array(bytes.buffer, 0, 2)
+    const got = ripple.stencil
+    if (!got?.bytes) mask = { failed: true }
+    else {
+      let different = 0, used = 0
+      for (let y = 0; y < height; y++)
+        for (let x = 0; x < width; x++) {
+          const value = got.bytes[(got.flipped ? got.height - 1 - y : y) * got.width + x]
+          const reference = bytes[8 + y * width + x]
+          if (value !== reference) different++
+          if (reference) used++
+        }
+      mask = { different: different / (width * height), used: used / (width * height) }
     }
-    return { any: any / (a.length / 4), share: different / (a.length / 4), max }
   }
-  const reference = await decode(gl)
-  const plain = await decode(software)
-  const colours = new Set(new Uint32Array(reference.buffer)).size
-  const canvas = new OffscreenCanvas(480, 272)
-  canvas.getContext('2d').putImageData(new ImageData(chrome, 480, 272), 0, 0)
-  const bytes = new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer())
-  return {
-    colours,
-    chrome: difference(chrome, reference, tolerance),
-    software: difference(plain, reference, tolerance),
-    png: btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join('')),
-  }
+  return { pictures: results, stencil: mask,
+    sound: { seconds: length / 88200, first: first < 0 ? null : first / 88200, worst, loudest, audible: audible / length } }
 }
 
 async function check(browser, url, file) {
   const name = basename(file)
-  const page = await browser.newPage()
+  const context = await browser.newContext()
   try {
-    const [gl, software] = await Promise.all([native(file, 'opengl'), native(file, 'software')])
-    await page.goto(`${url}?capture=${at * 1000}`)
-    await page.setInputFiles('#file', file)
-    await page.waitForFunction(() => ripple.capture || ripple.errors.length || ripple.phase === 'exited', null, { timeout: 40000 })
-    if (!(await page.evaluate(() => Boolean(ripple.capture))))
+    const page = await context.newPage()
+    await page.addInitScript((options) => (window.rippleOptions = options), { captures: times, presses, clock })
+    const chrome = async () => {
+      await page.goto(url)
+      await page.setInputFiles('#file', file)
+      const begin = Date.now()
+      await page.waitForFunction(() => ripple.stencil || ripple.errors.length || ripple.phase === 'exited', null, { timeout: limit })
+      return Date.now() - begin
+    }
+    const [reference, wallMs] = await Promise.all([native(file), chrome()])
+    if (!(await page.evaluate(() => Boolean(ripple.stencil))))
       throw Error((await page.evaluate(() => ripple.errors.join('; '))) || 'the program ended early')
-    const result = await page.evaluate(compare, { gl, software, tolerance })
+    const result = await page.evaluate(compare, { ...reference, tolerance })
     if (values.save)
-      await Promise.all(Object.entries({ native: gl, software, chrome: result.png }).map(([kind, data]) =>
-        writeFile(join(values.save, `${name}.${kind}.png`), Buffer.from(data, 'base64'))))
-    const failed = result.colours < 2 ? 'reference is one flat colour' : result.chrome.share > maxShare ? 'DIFFERENT' : ''
-    return { name, ...result, failed }
+      for (const [i, { png }] of result.pictures.entries()) {
+        await writeFile(join(values.save, `${name}.${times[i]}.chrome.png`), Buffer.from(png, 'base64'))
+        await writeFile(join(values.save, `${name}.${times[i]}.native.png`), Buffer.from(reference.pictures[i], 'base64'))
+      }
+    const failures = []
+    if (result.pictures.some(({ colours }) => colours < 2)) failures.push('a reference picture is one flat colour')
+    if (result.pictures.some(({ share }) => share > maxShare)) failures.push('PICTURE')
+    if (result.sound.worst > maxSoundStep) failures.push('SOUND')
+    if (result.stencil?.failed || result.stencil?.different > maxShare) failures.push('STENCIL')
+    return { name, ...result, wallMs, failures }
   } catch (error) {
-    return { name, failed: error.message.split('\n')[0] }
+    return { name, failures: [error.message.split('\n')[0]] }
   } finally {
-    await page.close()
+    await context.close()
   }
 }
 
 const site = await serve()
-const browser = await chromium.launch({ channel: 'chrome', args: process.platform === 'darwin' ? ['--use-angle=metal'] : [] })
+const browser = await chromium.launch({
+  channel: 'chrome',
+  args: ['--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
+})
 const results = []
 try {
   const queue = [...files]
@@ -118,11 +194,17 @@ try {
   await rm(temporary, { recursive: true, force: true })
 }
 
-const percent = ({ share, any, max }) => `${(share * 100).toFixed(2)}% (${(any * 100).toFixed(1)}% at all, max ${max})`
-console.log(`Pixels that differ from native OpenGL by more than ${tolerance}/255, at ${at} emulated seconds`)
-for (const result of results.sort((a, b) => a.name.localeCompare(b.name)))
-  console.log(`${result.name.padEnd(22)} ${result.chrome
-    ? `Chrome ${percent(result.chrome).padEnd(36)} native software ${percent(result.software)}` : ''} ${result.failed}`)
-const failed = results.filter((result) => result.failed).length
-console.log(failed ? `FAIL: ${failed} of ${results.length}` : `PASS: ${results.length} pictures`)
+const percent = (value) => `${(value * 100).toFixed(2)}%`
+for (const { name, pictures, sound, stencil, wallMs, failures } of results.sort((a, b) => a.name.localeCompare(b.name))) {
+  console.log(`${name}${wallMs ? `  (${(wallMs / 1000).toFixed(0)} s in Chrome)` : ''}  ${failures.length ? 'FAIL: ' + failures.join(', ') : 'ok'}`)
+  for (const { at, share, any, max } of pictures ?? [])
+    console.log(`  ${String(at).padStart(6)} s  ${any ? `${percent(any)} of pixels differ, by ${max}/255 at most, ${percent(share)} by more than ${tolerance}` : 'identical picture'}`)
+  if (sound)
+    console.log(`  sound     ${sound.first === null ? 'identical' : `differs from ${sound.first.toFixed(3)} s on, by ${sound.worst} at most`}` +
+      ` over ${sound.seconds.toFixed(1)} s, loudest ${sound.loudest}, ${percent(sound.audible)} not silent`)
+  if (stencil)
+    console.log(`  stencil   ${stencil.failed ? 'could not be read' : `${percent(stencil.different)} differs, ${percent(stencil.used)} not zero`}`)
+}
+const failed = results.filter(({ failures }) => failures.length).length
+console.log(failed ? `FAIL: ${failed} of ${results.length}` : `PASS: ${results.length} program(s)`)
 process.exit(failed ? 1 : 0)

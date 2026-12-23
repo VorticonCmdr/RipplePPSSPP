@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,6 +29,7 @@
 #include "Common/GPU/OpenGL/OpenGLGraphicsContext.h"
 #include "Common/Log/LogManager.h"
 #include "Common/Net/Resolve.h"
+#include "Common/StringUtils.h"
 #include "Common/System/Display.h"
 #include "Common/System/NativeApp.h"
 #include "Common/System/Request.h"
@@ -42,6 +44,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/FrameTiming.h"
 #include "Core/HLE/sceCtrl.h"
+#include "Core/HLE/sceRtc.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/HW/Display.h"
 #include "Core/Instance.h"
@@ -50,11 +53,12 @@
 #include "GPU/GPUState.h"
 #include "GPU/Common/GPUDebugInterface.h"
 #include "headless/Compare.h"
+#include "sound.h"
 
 namespace {
 
 // Shared with the page, which reads them by position in web/player.js.
-enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, STAT_COUNT = 16 };
+enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, STAT_COUNT = 16 };
 enum Input { BUTTONS, ANALOG_X, ANALOG_Y, PAUSE, INPUT_COUNT };
 enum State { BOOTING, RUNNING, STOPPED, FAILED };
 
@@ -68,7 +72,15 @@ struct Options {
 	bool unthrottled;
 	int width;
 	int height;
-	int captureMs;  // Emulated time at which to send one frame to the page for checks, or 0.
+	// For checks. Times are emulated seconds since boot.
+	std::vector<double> captures;  // When to send the page a picture, the last one with all sound so far.
+	struct Press {
+		double start;
+		double duration;
+		u32 buttons;
+	};
+	std::vector<Press> presses;  // Replaces the page's input, if not empty.
+	int clock;  // The PSP's date at power-on in Unix time, or 0 for the real one.
 } g_options;
 
 // Both reach the page through the module worker, from any thread.
@@ -121,7 +133,7 @@ CoreParameter Parameters() {
 	p.cpuCore = g_options.cpu;
 	p.gpuCore = GPUCORE_GLES;
 	p.graphicsContext = g_context;
-	p.enableSound = false;
+	p.enableSound = true;
 	p.fileToStart = Path(g_options.file);
 	p.headLess = false;
 	p.loadGameConfigs = false;
@@ -141,9 +153,9 @@ void ReadInput() {
 	__CtrlSetAnalogXY(CTRL_STICK_LEFT, g_input[ANALOG_X] / 32767.0f, g_input[ANALOG_Y] / 32767.0f);
 }
 
-// Sends the PSP's display to the page, 480x272 RGBA. Counts emulated time and picks the frame exactly
-// as --screenshot-at does in headless/Headless.cpp, so that both capture the same moment.
-void CaptureWhenDue() {
+// Counts emulated time as headless/Headless.cpp does, so that captures and presses given to both
+// happen at the same moment.
+double Elapsed() {
 	static double elapsed = 0.0;
 	static double last = CoreTiming::GetGlobalTimeUs() / 1000000.0;
 	const double now = CoreTiming::GetGlobalTimeUs() / 1000000.0;
@@ -151,33 +163,82 @@ void CaptureWhenDue() {
 		elapsed += now - last;
 	}
 	last = now;
-	if (!g_options.captureMs || elapsed < g_options.captureMs / 1000.0) {
+	return elapsed;
+}
+
+// PPSSPP's stencil buffer of the current render target, one byte per pixel, one step after the last
+// picture, which is where --stencil-save in headless/Headless.cpp stops.
+void SendStencil() {
+	GPUDebugBuffer stencil;
+	const bool ok = gpu->GetCurrentStencilbuffer(stencil) && stencil.GetFormat() == GPU_DBG_FORMAT_8BIT;
+	MAIN_THREAD_EM_ASM({
+		Module.onRipple({ type: 'stencil', width: $1, height: $2, flipped: $3, bytes: $0 ? HEAPU8.slice($0, $0 + $1 * $2) : null });
+	}, ok ? stencil.GetData() : nullptr, stencil.GetStride(), stencil.GetHeight(), stencil.GetFlipped());
+}
+
+// Sends the PSP's display to the page, 480x272 pixels, and at the end the sound.
+void CaptureWhenDue(double elapsed) {
+	static size_t next = 0;
+	static bool stencilNext = false;
+	if (stencilNext) {
+		stencilNext = false;
+		SendStencil();
+	}
+	if (next >= g_options.captures.size() || elapsed < g_options.captures[next]) {
 		return;
 	}
-	g_options.captureMs = 0;
+	const bool last = ++next == g_options.captures.size();
+	stencilNext = last;
 	GPUDebugBuffer buffer;
 	if (!gpu->GetCurrentFramebuffer(buffer, GPU_DBG_FRAMEBUF_DISPLAY, 1)) {
 		Fail("The picture could not be read back");
 		return;
 	}
 	// 512 pixels per row, of which the PSP shows 480.
-	std::vector<u32> *pixels = new std::vector<u32>(TranslateDebugBufferToCompare(&buffer, 512, 272));
-	MAIN_THREAD_ASYNC_EM_ASM({
-		Module.onRipple({ type: 'capture', stride: 512, bgra: HEAPU8.slice($0, $0 + $1) });
-		_ripple_release($2);
-	}, pixels->data(), (int)(pixels->size() * 4), pixels);
+	const std::vector<u32> pixels = TranslateDebugBufferToCompare(&buffer, 512, 272);
+	std::vector<int16_t> *sound = last ? g_soundRecording : nullptr;
+	MAIN_THREAD_EM_ASM({
+		Module.onRipple({
+			type: 'capture', at: $2, stride: 512, bgra: HEAPU8.slice($0, $0 + $1), sound: $3 ? HEAP16.slice($3 >> 1, ($3 >> 1) + $4) : null,
+		});
+	}, pixels.data(), (int)(pixels.size() * 4), g_options.captures[next - 1], sound ? sound->data() : nullptr, sound ? (int)sound->size() : 0);
+	if (last) {
+		delete g_soundRecording;
+		g_soundRecording = nullptr;
+	}
+}
+
+// Overlapping presses don't release each other's buttons.
+void PressScripted(double elapsed) {
+	u32 held = 0;
+	for (const Options::Press &press : g_options.presses) {
+		if (elapsed >= press.start && elapsed < press.start + press.duration) {
+			held |= press.buttons;
+		}
+	}
+	__CtrlUpdateButtons(held, ~held);
 }
 
 // What NativeFrame and EmuScreen do for one displayed frame, without the UI.
 void RunFrame(Draw::DrawContext *draw) {
 	using namespace Draw;
 	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape);
+	const double start = emscripten_get_now();
 
 	g_frameTiming.ComputePresentMode(draw, PSP_CoreParameter().fastForward);
 	draw->BeginFrame(DebugFlags::NONE);
 	gpu->BeginHostFrame(layout);
-	CaptureWhenDue();
-	PSP_RunLoopWhileState();
+	const double elapsed = Elapsed();
+	if (g_options.presses.empty()) {
+		ReadInput();
+		CaptureWhenDue(elapsed);
+		PSP_RunLoopWhileState();
+	} else {
+		PressScripted(elapsed);
+		CaptureWhenDue(elapsed);
+		// Finer steps, so short presses land. The same as in headless.
+		PSP_RunLoopFor((int)usToCycles(1000000 / 60));
+	}
 	if (coreState == CORE_NEXTFRAME) {
 		coreState = CORE_RUNNING_CPU;
 	}
@@ -188,11 +249,17 @@ void RunFrame(Draw::DrawContext *draw) {
 	gpu->CopyDisplayToOutput(layout);
 	draw->EndFrame();
 	draw->Present(g_frameTiming.PresentMode());
+	// The longest frame since the page last set this to zero. The usual waiting comes after this point.
+	const int32_t spent = (int32_t)((emscripten_get_now() - start) * 1000.0);
+	if (spent > g_stats[SLOWEST_US]) {
+		g_stats[SLOWEST_US] = spent;
+	}
 	g_frameTiming.PostSubmit();
 
 	g_stats[EMU_LOOPS]++;
 	g_stats[EMULATED_MS] = (int32_t)(CoreTiming::GetGlobalTimeUs() / 1000);
 	g_stats[VBLANKS] = __DisplayGetNumVblanks();
+	g_stats[SOUND_DROPPED] = g_soundDropped.load();
 }
 
 void EmuThread() {
@@ -207,6 +274,9 @@ void EmuThread() {
 	if (!booted || !PSP_IsInited()) {
 		Fail("Could not start the program: " + (error.empty() ? std::string("unknown reason") : error));
 	} else {
+		if (g_options.clock) {
+			RtcSetBaseTime(g_options.clock);
+		}
 		g_stats[STATE] = RUNNING;
 		Announce("started");
 		coreState = CORE_RUNNING_CPU;
@@ -216,7 +286,6 @@ void EmuThread() {
 				sleep_ms(10, "pause");
 				continue;
 			}
-			ReadInput();
 			RunFrame(draw);
 		}
 		if (coreState == CORE_RUNTIME_ERROR || coreState == CORE_STEPPING_CPU) {
@@ -258,7 +327,7 @@ EMSCRIPTEN_KEEPALIVE int ripple_render() {
 EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_stats() { return g_stats; }
 EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_input() { return g_input; }
 
-EMSCRIPTEN_KEEPALIVE void ripple_release(std::vector<u32> *pixels) { delete pixels; }
+EMSCRIPTEN_KEEPALIVE SoundRing *ripple_sound() { return &g_soundRing; }
 
 static void *RenderThread(void *) {
 	SetCurrentThreadName("RenderThread");
@@ -280,7 +349,7 @@ static void Configure() {
 	g_Config.Init();
 	g_Config.RestoreDefaults(RestoreSettingsBits::SETTINGS | RestoreSettingsBits::CONTROLS | RestoreSettingsBits::RECENT, false);
 	g_Config.bFirstRun = false;
-	g_Config.bEnableSound = false;  // P2
+	g_Config.bEnableSound = true;
 	g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
 	g_Config.bSoftwareRendering = false;
 	g_Config.iInternalResolution = 1;
@@ -298,9 +367,39 @@ static void Configure() {
 	CreateSysDirectories();
 }
 
+// For checks, before ripple_start. captures: "SECONDS,...". presses: "SECONDS:BUTTONS:DURATION,...",
+// as for headless --press, with a sceCtrl mask and 0.15 s if no duration is given.
+EMSCRIPTEN_KEEPALIVE void ripple_script(const char *captures, const char *presses, int clock) {
+	g_options.clock = clock;
+	std::vector<std::string> items;
+	SplitString(captures, ',', items);
+	for (const std::string &item : items) {
+		if (!item.empty()) {
+			g_options.captures.push_back(atof(item.c_str()));
+		}
+	}
+	items.clear();
+	SplitString(presses, ',', items);
+	for (const std::string &item : items) {
+		std::vector<std::string> parts;
+		SplitString(item, ':', parts);
+		if (parts.size() >= 2) {
+			g_options.presses.push_back({ atof(parts[0].c_str()), parts.size() > 2 ? atof(parts[2].c_str()) : 0.15,
+				(u32)strtoul(parts[1].c_str(), nullptr, 0) });
+		}
+	}
+	if (!g_options.captures.empty()) {
+		g_soundRecording = new std::vector<int16_t>();
+	}
+}
+
 // cpu: 0 = IR interpreter, 1 = plain interpreter. Returns 0 or an errno value.
-EMSCRIPTEN_KEEPALIVE int ripple_start(const char *file, int width, int height, int cpu, int unthrottled, int captureMs) {
-	g_options = { file, cpu ? CPUCore::INTERPRETER : CPUCore::IR_INTERPRETER, unthrottled != 0, width, height, captureMs };
+EMSCRIPTEN_KEEPALIVE int ripple_start(const char *file, int width, int height, int cpu, int unthrottled) {
+	g_options.file = file;
+	g_options.cpu = cpu ? CPUCore::INTERPRETER : CPUCore::IR_INTERPRETER;
+	g_options.unthrottled = unthrottled != 0;
+	g_options.width = width;
+	g_options.height = height;
 	TimeInit();
 	PPSSPP_ID = 1;
 	g_logManager.Init(&g_Config.bEnableLogging, true);

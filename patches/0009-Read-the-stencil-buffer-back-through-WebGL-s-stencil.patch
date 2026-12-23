@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 10:31:57 +0100
+Subject: [PATCH] Read the stencil buffer back through WebGL's stencil
+ texturing
+
+WebGL lists the extension under its own name, and its compiler wants the qualifiers in the standard order.
+---
+ Common/GPU/OpenGL/GLFeatures.cpp | 4 ++++
+ GPU/Common/DepthBufferCommon.cpp | 2 +-
+ GPU/GLES/StencilBufferGLES.cpp   | 2 +-
+ 3 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/Common/GPU/OpenGL/GLFeatures.cpp b/Common/GPU/OpenGL/GLFeatures.cpp
+index 782d856dcf4562be4e5058ee1ec70b50506b7ae9..68049b900f36cf2feaa836d4b0d82b5ae23846c8 100644
+--- a/Common/GPU/OpenGL/GLFeatures.cpp
++++ b/Common/GPU/OpenGL/GLFeatures.cpp
+@@ -417,6 +417,10 @@ bool CheckGLExtensions() {
+ 	gl_extensions.OES_copy_image = g_set_gl_extensions.count("GL_OES_copy_image") != 0 && es3OrDesktop;
+ 	gl_extensions.EXT_copy_image = g_set_gl_extensions.count("GL_EXT_copy_image") != 0 && es3OrDesktop;
+ 	gl_extensions.ARB_copy_image = g_set_gl_extensions.count("GL_ARB_copy_image") != 0;
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	// The same feature and constants under WebGL's name.
++	gl_extensions.ARB_stencil_texturing = g_set_gl_extensions.count("GL_WEBGL_stencil_texturing") != 0;
++#endif
+ 	gl_extensions.ARB_buffer_storage = g_set_gl_extensions.count("GL_ARB_buffer_storage") != 0;
+ 	gl_extensions.ARB_vertex_array_object = g_set_gl_extensions.count("GL_ARB_vertex_array_object") != 0;
+ 	gl_extensions.ARB_texture_float = g_set_gl_extensions.count("GL_ARB_texture_float") != 0;
+diff --git a/GPU/Common/DepthBufferCommon.cpp b/GPU/Common/DepthBufferCommon.cpp
+index a69445eda90a18b101dadf5ed61e763f9358041b..2519d46130736089673981ec2edab6e1507704ff 100644
+--- a/GPU/Common/DepthBufferCommon.cpp
++++ b/GPU/Common/DepthBufferCommon.cpp
+@@ -93,7 +93,7 @@ precision mediump float;
+ out vec4 fragColor0;
+ #endif
+ varying vec2 v_texcoord;
+-lowp uniform usampler2D tex;
++uniform lowp usampler2D tex;
+ void main() {
+   uint stencil = texture2D(tex, v_texcoord).r;
+   float scaled = float(stencil) / 255.0;
+diff --git a/GPU/GLES/StencilBufferGLES.cpp b/GPU/GLES/StencilBufferGLES.cpp
+index bf43e7a03964ab1d500295d189623c246d3e1079..968b5588b97c6bd19648085633f3cd4c7b753b4d 100644
+--- a/GPU/GLES/StencilBufferGLES.cpp
++++ b/GPU/GLES/StencilBufferGLES.cpp
+@@ -69,7 +69,7 @@ precision mediump float;
+ out vec4 fragColor0;
+ #endif
+ varying vec2 v_texcoord;
+-lowp uniform usampler2D tex;
++uniform lowp usampler2D tex;
+ void main() {
+   uint stencil = texture2D(tex, v_texcoord).r;
+   float scaled = float(stencil) / 255.0;

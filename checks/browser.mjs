@@ -71,6 +71,8 @@ function instrument() {
     vblanks: to.vblanks - from.vblanks,
     loops: to.loops - from.loops,
     // Time in the render thread's callback, including waiting for the next frame.
+    soundUnderruns: to.soundUnderruns - from.soundUnderruns,
+    soundDropped: to.soundDropped - from.soundDropped,
     renderMs: ((to.renderUs - from.renderUs) >>> 0) / 1000,
   })
 
@@ -228,11 +230,16 @@ async function collect(page, result) {
       errors: ripple.errors,
       log: ripple.log,
       stats: ripple.stats(),
+      sound: ripple.sound && {
+        state: ripple.sound.context.state,
+        rate: ripple.sound.context.sampleRate,
+        latencyMs: (ripple.sound.context.baseLatency + ripple.sound.context.outputLatency) * 1000,
+      },
       longtasks: probe.longtasks,
       stalls: probe.stalls,
     }
   })
-  Object.assign(result, { phase: state.phase, log: state.log, stats: state.stats })
+  Object.assign(result, { phase: state.phase, log: state.log, stats: state.stats, sound: state.sound })
   result.errors.push(...state.errors.map((text) => `core: ${text}`))
   const quietStart = state.startedAt === null ? Infinity : state.startedAt + settleMs
   result.longtasks = state.longtasks.map(({ start, ms }) => {
@@ -293,6 +300,11 @@ function report(result) {
       `Frame gaps  ${spread(run.frameGaps)}`,
       `Ping delay  ${spread(run.pings)}`,
     )
+  if (run && result.sound)
+    lines.push(
+      `Sound       ${result.sound.state}, ${result.sound.rate} Hz, ${result.stats.soundUnderruns} gaps in all` +
+        ` (${run.soundUnderruns} while measuring), loudest sample ${result.stats.soundPeak}`,
+    )
   stalls?.forEach(({ free, blocked, emulatedRatio, framesRatio }, i) =>
     lines.push(
       `Stall ${i + 1}     emulated ${percent(emulatedRatio)}` +
@@ -325,7 +337,8 @@ async function check(options, result, own) {
   own.browser = await chromium.launch({
     channel: 'chrome',
     headless: !options.headed,
-    args: process.platform === 'darwin' ? ['--use-angle=metal'] : [],
+    // Opening a file through automation is not a user gesture, which sound needs.
+    args: ['--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
     timeout: 20000,
   })
   result.chrome = own.browser.version()

@@ -24,10 +24,14 @@ const stick = { KeyI: [0, 1], KeyK: [0, -1], KeyJ: [-1, 0], KeyL: [1, 0] }
 let worker = null
 let stats = null
 let input = null
+let shared = null
 let phase = 'idle' // idle, starting, started, exited, error
 let startedAt = null
 let program = ''
-let capture = null // One exact frame, for checks/pictures.mjs
+let sound = null // { context, node, gain }
+let muted = false
+const captures = [] // Exact pictures and sound, for checks/pictures.mjs
+let stencil = null
 const errors = []
 const log = []
 const held = new Set()
@@ -62,6 +66,11 @@ function readStats() {
     vblanks: at(2),
     loops: at(3),
     renderUs: at(4) >>> 0,
+    soundDropped: at(6),
+    soundUnderruns: at(7),
+    soundPeak: at(8),
+    slowestUs: at(9),
+    discKB: at(10),
     state: states[at(5)] ?? 'unknown',
   }
 }
@@ -72,11 +81,41 @@ function coreUrl() {
   return url
 }
 
+// Chrome only lets a page make sound after the user has done something on it. Opening a file counts,
+// and any later key or click tries again.
+async function openSound() {
+  const context = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' })
+  const gain = new GainNode(context, { gain: muted ? 0 : 1 })
+  gain.connect(context.destination)
+  sound = { context, gain, node: null }
+  await context.audioWorklet.addModule(new URL('./audio.js', import.meta.url))
+  sound.node = new AudioWorkletNode(context, 'psp-sound', { numberOfInputs: 0, outputChannelCount: [2] })
+  sound.node.onprocessorerror = () => fail('The sound output stopped working.')
+  sound.node.connect(gain)
+  connectSound()
+}
+
+function connectSound() {
+  if (!sound?.node || !shared) return
+  sound.node.port.postMessage(shared)
+}
+
+function wakeSound() {
+  if (sound?.context.state === 'suspended' && phase === 'started' && !Atomics.load(input, 3))
+    sound.context.resume().catch(() => {})
+}
+addEventListener('pointerdown', wakeSound)
+addEventListener('keydown', wakeSound)
+
 function receive({ data }) {
   switch (data?.type) {
     case 'shared':
       stats = new Int32Array(data.buffer, data.stats, 16)
       input = new Int32Array(data.buffer, data.input, 4)
+      if (data.sound !== undefined) {
+        shared = { buffer: data.buffer, stats: data.stats, input: data.input, sound: data.sound }
+        connectSound()
+      }
       sendInput()
       break
     case 'started':
@@ -94,7 +133,10 @@ function receive({ data }) {
       break
     }
     case 'capture':
-      capture = data
+      captures.push(data)
+      break
+    case 'stencil':
+      stencil = data
       break
     case 'exit':
       if (phase === 'error') break
@@ -124,6 +166,7 @@ function start(file, options = {}) {
   document.activeElement?.blur()
   $('screen').focus({ preventScroll: true })
 
+  openSound().catch((error) => fail(`Sound could not be started: ${error.message}`))
   worker = new Worker(url, { type: 'module' })
   worker.onmessage = receive
   worker.onmessageerror = () => fail('The emulator sent a message this page cannot read.')
@@ -148,7 +191,7 @@ function open(file) {
     start(file, {
       cpu: query.get('cpu') === 'interpreter' ? 'interpreter' : 'ir',
       unthrottled: query.has('unthrottled'),
-      captureMs: Number(query.get('capture') ?? 0),
+      ...window.rippleOptions, // Set by checks before a file is opened.
     })
   } catch (error) {
     if (phase === 'idle') showError(error.message)
@@ -202,6 +245,15 @@ $('pause').onclick = () => {
   Atomics.store(input, 3, Number(paused))
   $('pause').textContent = paused ? 'Resume' : 'Pause'
   $('pause').ariaPressed = String(paused)
+  if (paused) sound?.context.suspend()
+  else sound?.context.resume()
+  $('screen').focus({ preventScroll: true })
+}
+$('sound').onclick = () => {
+  muted = !muted
+  if (sound) sound.gain.gain.setTargetAtTime(muted ? 0 : 1, sound.context.currentTime, 0.01)
+  $('sound').textContent = muted ? 'Sound off' : 'Sound on'
+  $('sound').ariaPressed = String(!muted)
   $('screen').focus({ preventScroll: true })
 }
 
@@ -249,8 +301,15 @@ window.ripple = {
   get startedAt() {
     return startedAt
   },
-  get capture() {
-    return capture
+  captures,
+  get raw() {
+    return stats
+  },
+  get stencil() {
+    return stencil
+  },
+  get sound() {
+    return sound
   },
   errors,
   log,

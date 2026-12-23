@@ -55,6 +55,13 @@ export async function serve({ port = 0, games = {}, fixtures = false } = {}) {
       const file = await locate(req.url.split('?')[0], games, fixtures)
       const info = file && (await stat(file))
       if (info?.isFile()) {
+        if (req.url.startsWith('/build/')) {
+          // Chrome keeps compiled WebAssembly only for responses it may store.
+          const tag = `"${info.size}-${info.mtimeMs}"`
+          res.setHeader('Cache-Control', 'no-cache')
+          res.setHeader('ETag', tag)
+          if (req.headers['if-none-match'] === tag) return res.writeHead(304).end()
+        }
         res.writeHead(200, {
           'Content-Type': types.get(extname(file).toLowerCase()) ?? 'application/octet-stream',
           'Content-Length': info.size,

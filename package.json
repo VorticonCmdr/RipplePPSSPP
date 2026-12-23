@@ -5,7 +5,9 @@
   "scripts": {
     "serve": "node web/serve.js",
     "check:browser": "node checks/browser.mjs",
-    "check:pictures": "node checks/pictures.mjs"
+    "check:pictures": "node checks/pictures.mjs",
+    "check:play": "node checks/play.mjs",
+    "check:units": "node checks/sound.mjs && node checks/disc.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.66.1"

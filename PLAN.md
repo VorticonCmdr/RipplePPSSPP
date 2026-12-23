@@ -150,6 +150,6 @@ Confirmed on 2026-12-23.
 
 - **P0 is done.** See the [results](docs/p0-results.md). The compact memory layout moves to P8.
 - **P1 is done.** See the [results](docs/p1-results.md). Rendering stays in a worker.
-- **P2 is next:** play a *Lemmings* level with sound. On-demand disc reads already work. Also
-  enable stencil readback (`WEBGL_stencil_texturing`) and test it, and look at frame pacing on
-  displays that are not 60 Hz.
+- **P2 is done.** See the [results](docs/p2-results.md), which hold the speed, memory and startup
+  baseline. Displays that are not 60 Hz are still untested.
+- **P3 is next.**
