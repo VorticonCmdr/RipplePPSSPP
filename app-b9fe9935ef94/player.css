@@ -100,7 +100,8 @@ progress {
   font-weight: 600;
   color: var(--accent);
 }
-button {
+button,
+select {
   color: inherit;
   background: transparent;
   font: 600 14px system-ui;
@@ -110,7 +111,11 @@ button {
   white-space: nowrap;
   cursor: pointer;
 }
-button:hover:enabled {
+option {
+  background: var(--panel);
+}
+button:hover:enabled,
+select:hover {
   background: #ffffff0c;
 }
 button:disabled {
@@ -395,7 +400,7 @@ body:has(.touching) header {
   .touching .bar {
     gap: 6px;
   }
-  .touching .bar button {
+  .touching .bar :is(button, select) {
     padding: 7px 9px;
     font-size: 13px;
   }
