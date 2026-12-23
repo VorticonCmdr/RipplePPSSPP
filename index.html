@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <script src="isolate.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>RipplePPSSPP · WebAssembly player</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='8' width='30' height='16' rx='8' fill='%2375eddb'/%3E%3Crect x='9' y='11' width='14' height='10' rx='1' fill='%230a101d'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="app-fccee7488361/player.css" />
+    <script type="module" src="app-fccee7488361/player.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1>RipplePPSSPP</h1>
+      <span class="credit">Powered by PPSSPP</span>
+    </header>
+    <main>
+      <section id="player" aria-label="Player">
+        <div id="viewport">
+          <canvas id="screen" width="480" height="272" tabindex="-1" aria-label="PSP display"></canvas>
+          <div id="welcome">
+            <button class="primary" id="choose" disabled>Open program</button>
+            <p>or drop a PSP program or disc image here</p>
+          </div>
+          <div id="drop" hidden>Drop to open</div>
+        </div>
+        <div id="touch" aria-hidden="true" hidden>
+          <div class="bank left">
+            <div class="row"><span data-button="0x100">L</span></div>
+            <div class="dpad">
+              <span data-button="0x10"></span><span data-button="0x80"></span>
+              <span data-button="0x20"></span><span data-button="0x40"></span>
+            </div>
+            <div class="stick"><span class="nub"></span></div>
+          </div>
+          <div class="bank right">
+            <div class="row"><span data-button="0x200">R</span></div>
+            <div class="faces">
+              <span data-button="0x1000"><svg viewBox="0 0 24 24"><path d="M12 4 21 19.5H3Z" /></svg></span>
+              <span data-button="0x8000"><svg viewBox="0 0 24 24"><path d="M4.5 4.5h15v15h-15Z" /></svg></span>
+              <span data-button="0x2000"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /></svg></span>
+              <span data-button="0x4000"><svg viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19" /></svg></span>
+            </div>
+            <div class="row"><span data-button="0x1">Select</span><span data-button="0x8">Start</span></div>
+          </div>
+        </div>
+        <input
+          type="file"
+          id="file"
+          accept=".elf,.prx,.pbp,.iso,.cso,.chd"
+          aria-label="PSP program"
+          disabled
+          hidden
+        />
+        <p id="error" role="alert" hidden></p>
+        <div class="bar">
+          <button id="pause" aria-pressed="false" disabled>Pause</button>
+          <button id="sound" aria-pressed="true">Sound on</button>
+          <button id="saves">Saves</button>
+          <button id="fullscreen" aria-pressed="false">Full screen</button>
+          <button id="reload" hidden>Open another</button>
+          <output id="stats"></output>
+          <span id="status" role="status">Loading</span>
+        </div>
+        <dialog id="savesDialog" aria-labelledby="savesTitle">
+          <div class="title">
+            <h2 id="savesTitle">Saves</h2>
+            <button id="closeSaves">Close</button>
+          </div>
+          <h3>Save states</h3>
+          <p id="noSlots">Open a game to save and load its state at any moment.</p>
+          <ol id="slots"></ol>
+          <h3>Memory Stick</h3>
+          <p>
+            <span id="stick"></span>. Your saves are kept in this browser only, and are deleted with its site
+            data. Export them now and then.
+          </p>
+          <div class="row">
+            <button id="export">Export as ZIP</button>
+            <button id="import">Import ZIP</button>
+            <input type="file" id="backup" accept=".zip" aria-label="ZIP file with saves" hidden />
+          </div>
+          <p id="importNote" hidden>To import, choose “Open another” first, which closes the game.</p>
+          <div id="confirmImport" hidden>
+            <p id="importText"></p>
+            <div class="row"><button id="doImport">Import</button><button id="cancelImport">Cancel</button></div>
+          </div>
+          <p id="savesMessage" role="status"></p>
+        </dialog>
+      </section>
+      <dl class="keys" aria-label="Keyboard controls">
+        <div><dt>D-pad</dt><dd><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></dd></div>
+        <div><dt>Analog</dt><dd><kbd>I</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd></dd></div>
+        <div><dt>Cross</dt><dd><kbd>X</kbd></dd></div>
+        <div><dt>Circle</dt><dd><kbd>C</kbd></dd></div>
+        <div><dt>Square</dt><dd><kbd>S</kbd></dd></div>
+        <div><dt>Triangle</dt><dd><kbd>D</kbd></dd></div>
+        <div><dt>L / R</dt><dd><kbd>Q</kbd><kbd>W</kbd></dd></div>
+        <div><dt>Start</dt><dd><kbd>Enter</kbd></dd></div>
+        <div><dt>Select</dt><dd><kbd>Right Shift</kbd><kbd>Backspace</kbd></dd></div>
+        <div><dt>Full screen</dt><dd><kbd>F</kbd></dd></div>
+      </dl>
+      <p class="hint">You can also use a gamepad, or touch the picture for on-screen controls.</p>
+    </main>
+    <footer>Unofficial, built on PPSSPP. <a href="license.html">License and source</a></footer>
+  </body>
+</html>

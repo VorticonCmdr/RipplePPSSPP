@@ -1,0 +1,367 @@
+import { checkFile } from './check.js'
+import { createControls } from './controls.js'
+import { createSaves } from './saves.js'
+
+const $ = (id) => document.getElementById(id)
+const query = new URLSearchParams(location.search)
+
+const states = ['booting', 'running', 'stopped', 'error']
+
+let worker = null
+let stats = null
+let input = null
+let shared = null
+let phase = 'idle' // idle, starting, started, exited, error
+let startedAt = null
+let program = ''
+let sound = null // { context, node, gain }
+let muted = false
+const captures = [] // Exact pictures and sound, for checks/pictures.mjs
+let stencil = null
+const errors = []
+const log = []
+let pausedByHand = false
+let current = ['', ''] // The status text and its kind.
+let noticeTimer = 0
+
+function show(text, kind) {
+  $('status').textContent = text
+  $('status').title = text
+  $('status').className = kind
+}
+
+function status(text, kind = '') {
+  current = [text, kind]
+  show(text, kind)
+}
+
+// Shows a message for a while in place of the current status.
+function notice(text) {
+  show(text, current[1])
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => show(...current), 6000)
+}
+
+function showError(message) {
+  $('error').textContent = message
+  $('error').hidden = false
+}
+
+// The canvas can be handed over only once, so any later failure needs a reload.
+function fail(message) {
+  phase = 'error'
+  errors.push(message)
+  showError(message)
+  status('Stopped by an error', 'bad')
+  $('pause').disabled = true
+  $('reload').hidden = !worker
+  controls.refresh()
+}
+
+function readStats() {
+  if (!stats) return null
+  const at = (index) => Atomics.load(stats, index)
+  return {
+    frames: at(0),
+    emulatedMs: at(1),
+    vblanks: at(2),
+    loops: at(3),
+    renderUs: at(4) >>> 0,
+    soundDropped: at(6),
+    soundUnderruns: at(7),
+    soundPeak: at(8),
+    slowestUs: at(9),
+    discKB: at(10),
+    state: states[at(5)] ?? 'unknown',
+  }
+}
+
+function coreUrl() {
+  const url = new URL(query.get('core') || './app-fccee7488361/core.js', location.href)
+  if (url.origin !== location.origin) throw Error('The core must come from the same origin.')
+  return url
+}
+
+// Chrome only lets a page make sound after the user has done something on it. Opening a file counts,
+// and any later key or click tries again.
+async function openSound() {
+  const context = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' })
+  const gain = new GainNode(context, { gain: muted ? 0 : 1 })
+  gain.connect(context.destination)
+  sound = { context, gain, node: null }
+  await context.audioWorklet.addModule(new URL('./audio.js', import.meta.url))
+  sound.node = new AudioWorkletNode(context, 'psp-sound', { numberOfInputs: 0, outputChannelCount: [2] })
+  sound.node.onprocessorerror = () => fail('The sound output stopped working.')
+  sound.node.connect(gain)
+  connectSound()
+}
+
+function connectSound() {
+  if (!sound?.node || !shared) return
+  sound.node.port.postMessage(shared)
+}
+
+function wakeSound() {
+  if (sound?.context.state === 'suspended' && phase === 'started' && !Atomics.load(input, 3))
+    sound.context.resume().catch(() => {})
+}
+addEventListener('pointerdown', wakeSound)
+addEventListener('keydown', wakeSound)
+
+function receive({ data }) {
+  switch (data?.type) {
+    case 'shared':
+      stats = new Int32Array(data.buffer, data.stats, 16)
+      input = new Int32Array(data.buffer, data.input, 4)
+      if (data.sound !== undefined) {
+        shared = { buffer: data.buffer, stats: data.stats, input: data.input, sound: data.sound }
+        connectSound()
+      }
+      controls.attach(input)
+      break
+    case 'started':
+      if (phase !== 'starting') break
+      phase = 'started'
+      startedAt = performance.now()
+      status(program, 'on')
+      $('pause').disabled = !input
+      updatePause()
+      break
+    case 'log': {
+      const line = String(data.line).slice(0, 2000)
+      log.push(line)
+      if (log.length > 500) log.shift()
+      console.debug(line)
+      break
+    }
+    case 'slots':
+    case 'state':
+    case 'storage': {
+      const problem = receiveSaves(data)
+      if (problem) showError(problem)
+      break
+    }
+    case 'capture':
+      captures.push(data)
+      break
+    case 'stencil':
+      stencil = data
+      break
+    case 'exit':
+      if (phase === 'error') break
+      phase = 'exited'
+      status('The program ended')
+      $('pause').disabled = true
+      controls.refresh()
+      break
+    case 'error':
+      fail(String(data.message))
+      break
+  }
+}
+
+function start(file, options = {}) {
+  if (!crossOriginIsolated) throw Error('This page is not cross-origin isolated.')
+  if (phase !== 'idle') throw Error('A program was already opened. Reload the page first.')
+  if (!file?.size) throw Error('This file is empty or cannot be read.')
+
+  const url = coreUrl()
+  program = file.name || 'Program'
+  phase = 'starting'
+  $('welcome').hidden = true
+  $('error').hidden = true
+  $('choose').disabled = $('file').disabled = true
+  $('reload').hidden = false
+  status(`Starting ${program}`)
+  document.activeElement?.blur()
+  $('screen').focus({ preventScroll: true })
+
+  openSound().catch((error) => fail(`Sound could not be started: ${error.message}`))
+  worker = new Worker(url, { type: 'module' })
+  worker.onmessage = receive
+  worker.onmessageerror = () => fail('The emulator sent a message this page cannot read.')
+  worker.onerror = (event) =>
+    // Failing to load the script gives an event without any message.
+    fail(
+      event.message
+        ? `${event.message} (${event.filename}:${event.lineno})`
+        : `The emulator could not be loaded from ${url.pathname}.`,
+    )
+  const canvas = $('screen').transferControlToOffscreen()
+  worker.postMessage({ type: 'start', canvas, file, name: program, options }, [canvas])
+}
+
+async function open(file) {
+  if (!file) return
+  if (phase !== 'idle') {
+    showError('A program is already open. Choose “Open another” first, which reloads the page.')
+    return
+  }
+  try {
+    const warning = await checkFile(file)
+    start(file, {
+      cpu: query.get('cpu') === 'interpreter' ? 'interpreter' : 'ir',
+      unthrottled: query.has('unthrottled'),
+      ...window.rippleOptions, // Set by checks before a file is opened.
+    })
+    if (warning) showError(warning)
+  } catch (error) {
+    if (phase === 'idle') showError(error.message)
+    else fail(error.message)
+  }
+}
+
+// The game rests while the user paused it, the tab is hidden or the saves are open.
+function updatePause() {
+  if (phase !== 'started' || !input) return
+  const paused = pausedByHand || document.hidden || $('savesDialog').open
+  Atomics.store(input, 3, Number(paused))
+  $('pause').textContent = paused ? 'Resume' : 'Pause'
+  $('pause').ariaPressed = String(paused)
+  const change = paused ? sound?.context.suspend() : sound?.context.resume()
+  change?.catch(() => {}) // Chrome may still wait for a key or click, see wakeSound.
+  controls.refresh()
+}
+document.addEventListener('visibilitychange', updatePause)
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await $('player').requestFullscreen()
+  } catch {
+    notice('Full screen is not available')
+  }
+}
+document.addEventListener('fullscreenchange', () => {
+  const full = Boolean(document.fullscreenElement)
+  $('fullscreen').textContent = full ? 'Exit full screen' : 'Full screen'
+  $('fullscreen').ariaPressed = String(full)
+  wakePointer()
+})
+
+// Full screen hides the pointer and the bar until the mouse moves or the picture is touched.
+let idleTimer = 0
+let pointer = ''
+function wakePointer() {
+  clearTimeout(idleTimer)
+  $('player').classList.remove('idle')
+  if (document.fullscreenElement)
+    idleTimer = setTimeout(() => $('player').classList.add('idle'), 2000)
+}
+for (const type of ['pointermove', 'pointerdown'])
+  $('player').addEventListener(type, (event) => {
+    if (event.target.closest('#touch')) return
+    // Chrome also reports moves when only the page under the pointer changed.
+    const position = `${event.screenX} ${event.screenY}`
+    if (type === 'pointermove' && position === pointer) return
+    pointer = position
+    wakePointer()
+  })
+
+const controls = createControls({
+  player: $('player'),
+  touchRoot: $('touch'),
+  playing: () => phase === 'started',
+  toggleFullscreen,
+  notice,
+})
+
+const receiveSaves = createSaves({
+  ask: (load, slot) => worker.postMessage({ type: 'state', load, slot }),
+  // Once a program is open, the emulator works on its own copy of the files.
+  canImport: () => phase === 'idle',
+})
+$('savesDialog').addEventListener('toggle', updatePause)
+$('savesDialog').addEventListener('close', () => $('screen').focus({ preventScroll: true }))
+
+$('choose').onclick = () => $('file').click()
+$('file').onchange = () => {
+  open($('file').files[0])
+  $('file').value = ''
+}
+$('reload').onclick = () => location.reload()
+$('pause').onclick = () => {
+  pausedByHand = !pausedByHand
+  updatePause()
+  $('screen').focus({ preventScroll: true })
+}
+$('fullscreen').onclick = () => {
+  toggleFullscreen()
+  $('screen').focus({ preventScroll: true })
+}
+$('sound').onclick = () => {
+  muted = !muted
+  if (sound) sound.gain.gain.setTargetAtTime(muted ? 0 : 1, sound.context.currentTime, 0.01)
+  $('sound').textContent = muted ? 'Sound off' : 'Sound on'
+  $('sound').ariaPressed = String(!muted)
+  $('screen').focus({ preventScroll: true })
+}
+
+const hasFiles = (event) => event.dataTransfer?.types.includes('Files')
+addEventListener('dragover', (event) => {
+  if (!hasFiles(event)) return
+  event.preventDefault()
+  $('drop').hidden = phase !== 'idle'
+})
+addEventListener('dragleave', (event) => {
+  if (!event.relatedTarget) $('drop').hidden = true
+})
+addEventListener('drop', (event) => {
+  if (!hasFiles(event)) return
+  event.preventDefault()
+  $('drop').hidden = true
+  if (crossOriginIsolated) open(event.dataTransfer.files[0])
+})
+
+let last = null
+setInterval(() => {
+  const now = readStats()
+  if (!now) return
+  const time = performance.now()
+  if (last) {
+    const wall = time - last.time
+    const fps = ((now.frames - last.frames) * 1000) / wall
+    const speed = ((now.emulatedMs - last.emulatedMs) * 100) / wall
+    $('stats').textContent =
+      `${fps.toFixed(0)} fps · ${speed.toFixed(0)}% speed · ${(now.emulatedMs / 1000).toFixed(0)} s`
+  }
+  last = { ...now, time }
+}, 1000)
+
+// `stats()` and `input` are null until the core has shared its memory.
+window.ripple = {
+  start,
+  stats: readStats,
+  get input() {
+    return input
+  },
+  get phase() {
+    return phase
+  },
+  get startedAt() {
+    return startedAt
+  },
+  captures,
+  get raw() {
+    return stats
+  },
+  get stencil() {
+    return stencil
+  },
+  get sound() {
+    return sound
+  },
+  errors,
+  log,
+}
+
+if (crossOriginIsolated) {
+  $('choose').disabled = $('file').disabled = false
+  status('Ready')
+} else {
+  showError(
+    'The player needs a current desktop Chrome with cross-origin isolation, which is not available here. ' +
+      'Reload the page to try again. A private window or an extension may block it.',
+  )
+  status('Unavailable', 'bad')
+}

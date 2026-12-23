@@ -1,0 +1,102 @@
+import { openDisc } from './disc.js'
+import { claim, MemoryStick, openRoot } from './memstick.js'
+
+// The module worker. It loads the emulator, hands the canvas to the render thread and then only serves
+// file reads and thread starts, so nothing here depends on the page's own thread.
+const module = new URL('../core-36b8e6d6164f/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
+const send = (message) => postMessage(message)
+const fail = (error) => send({ type: 'error', message: String(error?.message ?? error) })
+
+const memstick = '/memstick'
+const slotCount = 5
+let stick = null
+let slots = () => {}
+let core = null
+
+async function start({ canvas, file, name, options = {} }) {
+  const { default: createPPSSPP } = await import(module)
+  core = await createPPSSPP({
+    // The asset package is otherwise looked for next to this script.
+    locateFile: (path) => new URL(path, module).href,
+    onRipple: receive,
+    onAbort: fail,
+    print: (line) => send({ type: 'log', line }),
+    printErr: (line) => send({ type: 'log', line }),
+  })
+  const { FS, WORKERFS, GL } = core
+  send({
+    type: 'shared',
+    buffer: core.HEAPU8.buffer,
+    stats: core._ripple_stats(),
+    input: core._ripple_input(),
+    sound: core._ripple_sound(),
+  })
+
+  await claim()
+  FS.mkdir(memstick)
+  stick = new MemoryStick(core, memstick, await openRoot(), (state, error) => {
+    send({ type: 'storage', state, error })
+    if (state === 'saved') slots()
+  })
+  await stick.load()
+
+  // WORKERFS shows the file to the emulator without copying it. The reading itself is ours.
+  const disc = openDisc(file)
+  const stats = new Int32Array(core.HEAPU8.buffer, core._ripple_stats(), 16)
+  WORKERFS.stream_ops.read = (_, target, offset, length, position) => {
+    const count = disc.read(target, offset, length, position)
+    stats[10] = disc.loaded >> 10
+    return count
+  }
+  const safe = name.replace(/[^\w. ()[\]-]/g, '_')
+  FS.mkdir('/disc')
+  FS.mount(WORKERFS, { blobs: [{ name: safe, data: file }] }, '/disc')
+
+  // Emscripten expects page elements here. An OffscreenCanvas has no id, so register it by hand.
+  const shared = core._malloc(12)
+  new Int32Array(core.HEAPU8.buffer, shared, 3).set([canvas.width, canvas.height, 0])
+  GL.offscreenCanvases.canvas = { offscreenCanvas: canvas, canvasSharedPtr: shared, id: 'canvas' }
+
+  if (options.captures) {
+    const captures = core.stringToNewUTF8(options.captures.join())
+    const presses = core.stringToNewUTF8(options.presses ?? '')
+    core._ripple_script(captures, presses, options.clock ?? 0)
+    core._free(captures)
+    core._free(presses)
+  }
+
+  const path = core.stringToNewUTF8('/disc/' + safe)
+  const result = core._ripple_start(
+    path, canvas.width, canvas.height, options.cpu === 'interpreter' ? 1 : 0, options.unthrottled ? 1 : 0)
+  core._free(path)
+  if (result) throw Error('Could not start the render thread (error ' + result + ')')
+}
+
+// Messages from the emulator go to the page. Some need an answer from the files first.
+function receive(message) {
+  send(message)
+  if (message.type === 'started') {
+    slots = () => send({ type: 'slots', slots: listSlots(message.prefix) })
+    slots()
+  }
+}
+
+// What the page shows for each save state: when it was made, and a small JPEG if there is one.
+function listSlots(prefix) {
+  const { FS } = core
+  const base = `${memstick}/PSP/PPSSPP_STATE/${prefix}`
+  return Array.from({ length: slotCount }, (_, slot) => {
+    const state = `${base}_${slot}.ppst`
+    if (!FS.analyzePath(state).exists) return null
+    const picture = `${base}_${slot}.jpg`
+    return {
+      time: Number(FS.stat(state).mtime),
+      picture: FS.analyzePath(picture).exists ? FS.readFile(picture) : null,
+    }
+  })
+}
+
+addEventListener('message', ({ data }) => {
+  if (data?.type === 'start') start(data).catch(fail)
+  if (data?.type === 'state') core._ripple_state(data.load ? 1 : 0, data.slot)
+})
