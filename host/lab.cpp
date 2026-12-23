@@ -2,6 +2,7 @@
 
 #include <emscripten.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <vector>
 
@@ -12,6 +13,8 @@
 #include "Core/CoreTiming.h"
 #include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceRtc.h"
+#include "Core/MIPS/IR/IRInst.h"
+#include "Core/MIPS/IR/IRWasmJit.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MemMap.h"
 #include "GPU/Common/GPUDebugInterface.h"
@@ -186,6 +189,24 @@ static void SendHashes() {
 	MAIN_THREAD_EM_ASM({ Module.onRipple({ type: 'hash', text: UTF8ToString($0) }); }, text.c_str());
 }
 
+// What the JIT left to the interpreter, most often first.
+static void SendJitReport() {
+	const MIPSComp::WasmJitStats &stats = MIPSComp::g_wasmJitStats;
+	std::vector<std::pair<u32, int>> ops;
+	for (int op = 0; op < 256; op++) {
+		if (stats.interpreted[op]) {
+			ops.push_back({ stats.interpreted[op], op });
+		}
+	}
+	std::sort(ops.rbegin(), ops.rend());
+	std::string text = StringFromFormat("%d blocks in %d modules, %d KB, %d rejected, %.1f ms, longest %.1f ms\n",
+		stats.blocks, stats.modules, stats.bytes / 1024, stats.rejected, stats.ms, stats.longestMs);
+	for (const auto &[count, op] : ops) {
+		text += StringFromFormat("%10u  %s\n", count, GetIRMeta((IROp)op)->name);
+	}
+	MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'jit', text: UTF8ToString($0) }); _free($0); }, strdup(text.c_str()));
+}
+
 bool BeforeFrame() {
 	const double elapsed = Elapsed();
 	Input(elapsed);
@@ -206,6 +227,9 @@ bool BeforeFrame() {
 		g_soundRecording = nullptr;
 	}
 	if (g_marks.Due(elapsed)) {
+		if (g_marks.Finished()) {
+			SendJitReport();
+		}
 		MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'mark', at: $0, ms: $1 }); }, g_marks.Last(), emscripten_get_now());
 	}
 	if (g_slowdownMs > 0.0) {

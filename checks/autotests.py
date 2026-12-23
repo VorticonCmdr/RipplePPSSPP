@@ -86,7 +86,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('prefix', nargs='*', help='only tests starting with one of these')
     parser.add_argument('--builds', default='native,wasm')
-    parser.add_argument('--cpu', default='ir', choices=('ir', 'interpreter'))
+    parser.add_argument('--cpu', default='ir', choices=('ir', 'interpreter', 'jit'))
     parser.add_argument('--jobs', type=int, default=6)
     parser.add_argument('--batch', type=int, default=12)
     parser.add_argument('--isolate', action='store_true', help='run every test alone from the start')

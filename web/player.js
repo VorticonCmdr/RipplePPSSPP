@@ -20,6 +20,7 @@ let sound = null // { context, node, gain }
 let muted = false
 const captures = [] // Exact pictures and sound, for checks/pictures.mjs
 let stencil = null
+let jitReport = ''
 const labLog = [] // Hashes and times from exact runs, for lab/
 const errors = []
 const log = []
@@ -76,6 +77,9 @@ function readStats() {
     soundPeak: at(8),
     slowestUs: at(9),
     discKB: at(10),
+    jitBlocks: at(11),
+    jitMs: at(12),
+    jitLongestUs: at(13),
     state: states[at(5)] ?? 'unknown',
   }
 }
@@ -163,6 +167,9 @@ function receive({ data }) {
     case 'mark':
       labLog.push(data)
       break
+    case 'jit':
+      jitReport = data.text
+      break
     case 'input':
       recorder?.add(data.event)
       break
@@ -228,7 +235,7 @@ async function open(file) {
     const warning = await checkFile(file)
     recorder?.open(file.name)
     start(file, {
-      cpu: query.get('cpu') === 'interpreter' ? 'interpreter' : 'ir',
+      cpu: ['ir', 'interpreter'].includes(query.get('cpu')) ? query.get('cpu') : 'jit',
       unthrottled: query.has('unthrottled'),
       ...window.rippleOptions,
       ...(recorder && { lab: { ...recorder.lab, ...window.rippleOptions?.lab } }), // Set by checks before a file is opened.
@@ -376,6 +383,9 @@ window.ripple = {
   },
   captures,
   labLog,
+  get jitReport() {
+    return jitReport
+  },
   get raw() {
     return stats
   },

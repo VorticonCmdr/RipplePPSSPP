@@ -155,4 +155,5 @@ Confirmed on 2026-12-23.
 - **P3 is done.** See the [results](docs/p3-results.md). The player is online at
   https://www.decompile.tools/RipplePPSSPP/.
 - **P4 is done.** See the [results](docs/p4-results.md).
-- **P5 is next.** It needs a demanding game to measure. Compare its hashes with the IR interpreter.
+- **P5 is done.** See the [results](docs/p5-results.md). No demanding commercial game has been measured yet.
+- **P6 is next.** Start with vertex decoding and the software transform, which now take the most time.

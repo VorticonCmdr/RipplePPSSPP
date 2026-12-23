@@ -1,8 +1,8 @@
 // Replay scenes twice and compare hashes of the CPU, the memory and the sound along the way.
-//   node lab/replay.mjs [--list file.json] [--every seconds] [--a dir] [--b dir] [--cpu-a ir|interpreter]
-//                       [--cpu-b ir|interpreter] [scene ...]
-// By default both runs use build/web, so any difference means the emulator does not repeat itself.
-// With --a and --b it compares two builds. Reports the first moment where the runs part.
+//   node lab/replay.mjs [--list file.json] [--every seconds] [--a dir] [--b dir] [--cpu-a ir|jit]
+//                       [--cpu-b jit|ir] [scene ...]
+// By default both runs use build/web, one with the IR interpreter and one with the JIT, so this checks at once
+// that the emulator repeats itself and that the JIT is right. With --a and --b it compares two builds. Reports the first moment where the runs part.
 import { parseArgs } from 'node:util'
 import { resolve } from 'node:path'
 import { serve } from '../web/serve.js'
@@ -17,7 +17,7 @@ const { values, positionals } = parseArgs({
     a: { type: 'string', default: current },
     b: { type: 'string', default: current },
     'cpu-a': { type: 'string', default: 'ir' },
-    'cpu-b': { type: 'string', default: 'ir' },
+    'cpu-b': { type: 'string', default: 'jit' },
   },
 })
 const every = Number(values.every)

@@ -1,5 +1,5 @@
 // Compare the speed of two builds in Chrome, without a speed limit.
-//   node lab/bench.mjs --a dir [--b dir] [--pairs 6] [--cpu-a ir] [--cpu-b ir] [--slowdown-b microseconds]
+//   node lab/bench.mjs --a dir [--b dir] [--pairs 6] [--cpu-a jit|ir] [--cpu-b jit|ir] [--slowdown-b microseconds]
 //                      [--list file.json] [--json file] [scene ...]
 // Without --a, both sides are build/web: with --slowdown-b that shows what the benchmark can notice, and
 // without it, whether it raises false alarms.
@@ -20,8 +20,8 @@ const { values, positionals } = parseArgs({
   options: {
     a: { type: 'string', default: current },
     b: { type: 'string', default: current },
-    'cpu-a': { type: 'string', default: 'ir' },
-    'cpu-b': { type: 'string', default: 'ir' },
+    'cpu-a': { type: 'string', default: 'jit' },
+    'cpu-b': { type: 'string', default: 'jit' },
     'slowdown-b': { type: 'string', default: '0' },
     pairs: { type: 'string', default: '6' },
     list: { type: 'string', multiple: true },

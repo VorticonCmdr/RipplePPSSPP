@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 12:55:52 +0100
+Subject: [PATCH] Hand blocks over to the interpreter at a break
+
+Compilers put a break behind every division, which kept whole loops out of
+the JIT.
+---
+ Core/MIPS/IR/IRWasmJit.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/Core/MIPS/IR/IRWasmJit.cpp b/Core/MIPS/IR/IRWasmJit.cpp
+index 254feeb5710e3ec600931e3719a9e5c3a88815b2..c6ab5ac1aa3e86d5858b7e50328ef4214eb22071 100644
+--- a/Core/MIPS/IR/IRWasmJit.cpp
++++ b/Core/MIPS/IR/IRWasmJit.cpp
+@@ -75,6 +75,10 @@ static constexpr int MAX_SLICES_WAITING = 100;
+ 
+ // Called from compiled code.
+ 
++static u32 RunRest(MIPSState *mips, const IRInst *inst) {
++	return IRInterpret(mips, inst);
++}
++
+ static void RunOne(MIPSState *mips, const IRInst *inst) {
+ 	g_wasmJitStats.interpreted[(int)inst->op]++;
+ 	const IRInst alone[2] = { *inst, IRInst{ IROp::ExitToConst } };
+@@ -1290,7 +1294,8 @@ class BlockCompiler {
+ 			ExitIf(inst->constant);
+ 			break;
+ 
+-		// These can stop the block halfway.
++		// These can stop the block halfway, and are rare: compilers put a break behind every division, for a zero
++		// divisor. The interpreter runs the rest of the block from here.
+ 		case IROp::Break:
+ 		case IROp::Breakpoint:
+ 		case IROp::MemoryCheck:
+@@ -1300,6 +1305,13 @@ class BlockCompiler {
+ 		case IROp::ValidateAddress128:
+ 		case IROp::ExitToConstIfFpTrue:
+ 		case IROp::ExitToConstIfFpFalse:
++			Store(true);
++			Get(0);
++			Const((u32)(uintptr_t)inst);
++			Call(&RunRest, SIG_DISPATCH);
++			Emit(RETURN);
++			ended_ = true;
++			break;
+ 		case IROp::Bad:
+ 			return false;
+ 

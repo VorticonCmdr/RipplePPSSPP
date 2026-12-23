@@ -1,0 +1,1860 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 12:37:59 +0100
+Subject: [PATCH] Compile hot IR blocks to WebAssembly
+
+IRWasmJit runs the IR interpreter's blocks and translates those that run
+often into functions, in small modules made at run time. They follow the
+same IR at the same block boundaries, so emulated time doesn't change.
+---
+ CMakeLists.txt                    |    6 +-
+ Core/CMakeLists.txt               |    2 +
+ Core/MIPS/IR/IRJit.h              |    1 -
+ Core/MIPS/IR/IRWasmJit.cpp        | 1640 +++++++++++++++++++++++++++++
+ Core/MIPS/IR/IRWasmJit.h          |   76 ++
+ Core/MIPS/JitCommon/JitCommon.cpp |    3 +
+ unittest/JitHarness.cpp           |   17 +
+ 7 files changed, 1743 insertions(+), 2 deletions(-)
+ create mode 100644 Core/MIPS/IR/IRWasmJit.cpp
+ create mode 100644 Core/MIPS/IR/IRWasmJit.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 89d1d74d10c264fb31368b395887a1b17e504d34..d69d63b65a5754b7fe3b72e80d9879b9af399e13 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -102,7 +102,8 @@ endif()
+ if(EMSCRIPTEN)
+ 	# Every object needs these for shared memory, SIMD and exceptions to link together.
+ 	add_compile_options(-pthread -msimd128 -fwasm-exceptions)
+-	add_link_options(-pthread -msimd128 -fwasm-exceptions)
++	# The JIT adds its functions to the table.
++	add_link_options(-pthread -msimd128 -fwasm-exceptions -sALLOW_TABLE_GROWTH=1)
+ 	set(X86_DEVICE OFF)
+ 	set(USING_GLES2 ON)
+ 	set(USING_EGL OFF)
+@@ -1504,6 +1505,9 @@ if(UNITTEST)
+ 	if(WIN32)
+ 		target_link_libraries(PPSSPPUnitTest d2d1 dwrite d3d11 mfuuid comctl32)
+ 	endif()
++	if(EMSCRIPTEN)
++		target_link_options(PPSSPPUnitTest PRIVATE ${NODE_PROGRAM_LINK_OPTIONS})
++	endif()
+ 	setup_target_project(PPSSPPUnitTest unittest)
+ 	add_test(arm64_emitter PPSSPPUnitTest Arm64Emitter)
+ 	add_test(arm_emitter PPSSPPUnitTest ArmEmitter)
+diff --git a/Core/CMakeLists.txt b/Core/CMakeLists.txt
+index 55e2b70e5cfba0d2957dac6276c055182c6f979b..e810f2a8b83f042df5a3477ceeb59442928f201d 100644
+--- a/Core/CMakeLists.txt
++++ b/Core/CMakeLists.txt
+@@ -13,6 +13,8 @@ list(APPEND CoreExtra
+ 	MIPS/IR/IRInst.cpp
+ 	MIPS/IR/IRInst.h
+ 	MIPS/IR/IRInterpreter.cpp
++	MIPS/IR/IRWasmJit.cpp
++	MIPS/IR/IRWasmJit.h
+ 	MIPS/IR/IRInterpreter.h
+ 	MIPS/IR/IRJit.cpp
+ 	MIPS/IR/IRJit.h
+diff --git a/Core/MIPS/IR/IRJit.h b/Core/MIPS/IR/IRJit.h
+index 42df71f68e007e4982e330ef1bb4b6010a3ddd25..ebdce297b051c8d88f36031e8722051f11bb66d3 100644
+--- a/Core/MIPS/IR/IRJit.h
++++ b/Core/MIPS/IR/IRJit.h
+@@ -286,7 +286,6 @@ class IRInterpreterJit : public IRJit {
+ 		return profiling_;
+ 	}
+ 
+-private:
+ 	// In IR instructions (8 bytes each).
+ 	static constexpr u32 MAX_ARENA_SIZE = 4 * 1024 * 1024;
+ 
+diff --git a/Core/MIPS/IR/IRWasmJit.cpp b/Core/MIPS/IR/IRWasmJit.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..254feeb5710e3ec600931e3719a9e5c3a88815b2
+--- /dev/null
++++ b/Core/MIPS/IR/IRWasmJit.cpp
+@@ -0,0 +1,1640 @@
++// Copyright (c) 2026- PPSSPP Project.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++#include "ppsspp_config.h"
++
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++
++#include <emscripten.h>
++#include <wasm_simd128.h>
++
++#include "Common/Log.h"
++#include "Common/Math/math_util.h"
++#include "Core/Core.h"
++#include "Core/CoreTiming.h"
++#include "Core/MemMap.h"
++#include "Core/MIPS/IR/IRInst.h"
++#include "Core/MIPS/IR/IRWasmJit.h"
++#include "Core/MIPS/MIPSVFPUUtils.h"
++
++// The bytes must be copied out of shared memory. The module puts its functions into the table itself.
++EM_JS(int, WasmJitInstall, (const u8 *bytes, int size), {
++	try {
++		new WebAssembly.Instance(new WebAssembly.Module(HEAPU8.slice(bytes, bytes + size)), { e: { m: wasmMemory, t: wasmTable } });
++		return 1;
++	} catch (e) {
++		err('IRWasmJit: ' + e);
++		return 0;
++	}
++});
++
++EM_JS(int, WasmJitGrowTable, (int count), {
++	try {
++		return wasmTable.grow(count);
++	} catch (e) {
++		err('IRWasmJit: ' + e);
++		return 0;
++	}
++});
++
++namespace MIPSComp {
++
++WasmJitStats g_wasmJitStats;
++int IRWasmJit::threshold = 40;
++
++typedef u32 (*BlockFunc)(MIPSState *mips);
++
++// Takes the place of an IRInst, just before the block's first one.
++struct BlockHeader {
++	u16 unused;
++	u16 runs;  // In the interpreter, up to the threshold
++	u32 slot;  // The compiled function in the table, or 0
++};
++static_assert(sizeof(BlockHeader) == sizeof(IRInst));
++
++static constexpr u16 NEVER_COMPILE = 0xFFFF;
++static constexpr size_t MAX_BATCH = 64;
++static constexpr int MAX_SLICES_WAITING = 100;
++
++// Called from compiled code.
++
++static void RunOne(MIPSState *mips, const IRInst *inst) {
++	g_wasmJitStats.interpreted[(int)inst->op]++;
++	const IRInst alone[2] = { *inst, IRInst{ IROp::ExitToConst } };
++	IRInterpret(mips, alone);
++}
++
++static int ConvertToInt(float value, int mode) {
++	switch (IRRoundMode(mode & 3)) {
++	case IRRoundMode::RINT_0: return SaturatedFloatToInt(round_ieee_754(value));
++	case IRRoundMode::CAST_1: return SaturatedFloatToInt(truncf(value));
++	case IRRoundMode::CEIL_2: return SaturatedFloatToInt(ceilf(value));
++	default: return SaturatedFloatToInt(floorf(value));
++	}
++}
++
++static float Dot(v128_t a, v128_t b) {
++	alignas(16) float x[4], y[4];
++	wasm_v128_store(x, a);
++	wasm_v128_store(y, b);
++	return vfpu_dot(x, y);
++}
++
++static v128_t Cross(v128_t a, v128_t b) {
++	alignas(16) float x[4], y[4], result[4];
++	wasm_v128_store(x, a);
++	wasm_v128_store(y, b);
++	vfpu_cross(result, x, y);
++	return wasm_v128_load(result);
++}
++
++static v128_t MultiDot(v128_t a, v128_t b, v128_t c, v128_t d, v128_t v, u32 constant) {
++	alignas(16) float block[16], vector[4], result[4];
++	wasm_v128_store(block, a);
++	wasm_v128_store(block + 4, b);
++	wasm_v128_store(block + 8, c);
++	wasm_v128_store(block + 12, d);
++	wasm_v128_store(vector, v);
++	vfpu_multi_dot(result, block, vector, IRMULTIDOT_TERMS(constant), (constant & IRMULTIDOT_TRANSPOSED) != 0);
++	for (int i = 0; i < 4; i++) {
++		if (IRMULTIDOT_SKIP(constant) & (1 << i))
++			result[i] = 0.0f;
++	}
++	return wasm_v128_load(result);
++}
++
++static u32 Mirrored16(u32 address) {
++	return Memory::DepthMirrored16(address);
++}
++
++namespace {
++
++enum Type : u8 { I32 = 0x7F, I64 = 0x7E, F32 = 0x7D, V128 = 0x7B };
++
++enum Op : u8 {
++	UNREACHABLE = 0x00, IF = 0x04, ELSE = 0x05, END = 0x0B, RETURN = 0x0F, CALL_INDIRECT = 0x11, RETURN_CALL = 0x12,
++	RETURN_CALL_INDIRECT = 0x13, SELECT = 0x1B, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22,
++	I32_LOAD = 0x28, F32_LOAD = 0x2A, I32_LOAD8_S = 0x2C, I32_LOAD8_U = 0x2D, I32_LOAD16_S = 0x2E, I32_LOAD16_U = 0x2F,
++	I32_STORE = 0x36, F32_STORE = 0x38, I32_STORE8 = 0x3A, I32_STORE16 = 0x3B, I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43,
++	I32_EQZ = 0x45, I32_EQ = 0x46, I32_NE = 0x47, I32_LT_S = 0x48, I32_LT_U = 0x49, I32_GT_S = 0x4A, I32_LE_S = 0x4C,
++	I32_LE_U = 0x4D, I32_GE_S = 0x4E, F32_EQ = 0x5B, F32_NE = 0x5C, F32_LT = 0x5D, F32_GT = 0x5E, F32_LE = 0x5F, F32_GE = 0x60,
++	I32_CLZ = 0x67, I32_ADD = 0x6A, I32_SUB = 0x6B, I32_DIV_S = 0x6D, I32_DIV_U = 0x6E, I32_REM_S = 0x6F, I32_REM_U = 0x70,
++	I32_AND = 0x71, I32_OR = 0x72, I32_XOR = 0x73, I32_SHL = 0x74, I32_SHR_S = 0x75, I32_SHR_U = 0x76, I32_ROTL = 0x77, I32_ROTR = 0x78,
++	I64_ADD = 0x7C, I64_SUB = 0x7D, I64_MUL = 0x7E, I64_OR = 0x84, I64_SHL = 0x86, I64_SHR_U = 0x88,
++	F32_ABS = 0x8B, F32_NEG = 0x8C, F32_SQRT = 0x91, F32_ADD = 0x92, F32_SUB = 0x93, F32_MUL = 0x94, F32_DIV = 0x95,
++	I32_WRAP_I64 = 0xA7, I64_EXTEND_I32_S = 0xAC, I64_EXTEND_I32_U = 0xAD, F32_CONVERT_I32_S = 0xB2,
++	I32_REINTERPRET_F32 = 0xBC, F32_REINTERPRET_I32 = 0xBE, I32_EXTEND8_S = 0xC0, I32_EXTEND16_S = 0xC1,
++	SATURATING = 0xFC, SIMD = 0xFD, ATOMIC = 0xFE, VOID = 0x40, FUNC = 0x60,
++};
++
++enum SimdOp : u32 {
++	V_LOAD = 0, V_STORE = 11, V_CONST = 12, V_SHUFFLE = 13, I32X4_SPLAT = 17, F32X4_SPLAT = 19, I32X4_EXTRACT = 27, F32X4_EXTRACT = 31,
++	F32X4_REPLACE = 32, I32X4_EQ = 55, I32X4_LT_S = 57, I32X4_GT_S = 59, F32X4_EQ = 65, F32X4_NE = 66, F32X4_LT = 67, F32X4_GT = 68,
++	F32X4_LE = 69, F32X4_GE = 70, V_AND = 78, V_ANDNOT = 79, V_OR = 80, V_XOR = 81, V_BITSELECT = 82, F32X4_ABS = 224, F32X4_NEG = 225,
++	I32X4_BITMASK = 164, I32X4_SHL = 171, I32X4_SHR_S = 172, I32X4_SHR_U = 173, F32X4_ADD = 228, F32X4_SUB = 229, F32X4_MUL = 230,
++	F32X4_DIV = 231, F32X4_CONVERT_I32X4_S = 250,
++};
++
++// The signatures in every module's type section, in this order.
++enum Signature : u32 { SIG_BLOCK, SIG_DISPATCH, SIG_RUN_ONE, SIG_F_F, SIG_I_FI, SIG_F_VV, SIG_V_VV, SIG_MULTI_DOT, SIG_COUNT };
++const u8 signatures[] = {
++	FUNC, 1, I32, 1, I32,  // SIG_BLOCK: (mips) -> pc. Also Mirrored16.
++	FUNC, 2, I32, I32, 1, I32,
++	FUNC, 2, I32, I32, 0,
++	FUNC, 1, F32, 1, F32,
++	FUNC, 2, F32, I32, 1, I32,
++	FUNC, 2, V128, V128, 1, F32,
++	FUNC, 2, V128, V128, 1, V128,
++	FUNC, 6, V128, V128, V128, V128, V128, I32, 1, V128,
++};
++
++struct Bytes : std::vector<u8> {
++	void Unsigned(u32 value) {
++		while (value >= 0x80) {
++			push_back((u8)(value | 0x80));
++			value >>= 7;
++		}
++		push_back((u8)value);
++	}
++	void Signed(s32 value) {
++		while (value < -0x40 || value >= 0x40) {
++			push_back((u8)(value | 0x80));
++			value >>= 7;
++		}
++		push_back((u8)(value & 0x7F));
++	}
++	void Word(u32 value) {
++		for (int i = 0; i < 4; i++)
++			push_back((u8)(value >> (i * 8)));
++	}
++	void Append(const std::vector<u8> &other) { insert(end(), other.begin(), other.end()); }
++	void Section(u8 id, const std::vector<u8> &content) {
++		push_back(id);
++		Unsigned((u32)content.size());
++		Append(content);
++	}
++};
++
++// MIPSState as 32-bit words, which is how IR numbers the integer registers. The float registers start at FLOATS.
++constexpr u32 WORDS = 256;
++constexpr u32 FLOATS = offsetof(MIPSState, f) / 4;
++constexpr u32 PC = offsetof(MIPSState, pc) / 4;
++constexpr u32 LO = IRREG_LO;
++constexpr u32 HI = IRREG_HI;
++constexpr u32 FCR31 = IRREG_FCR31;
++constexpr u32 FPCOND = IRREG_FPCOND;
++constexpr u32 LLBIT = IRREG_LLBIT;
++constexpr u32 CC = IRREG_VFPU_CC;
++constexpr u32 DOWNCOUNT = offsetof(MIPSState, downcount) / 4;
++static_assert(offsetof(MIPSState, r) == 0 && LO == offsetof(MIPSState, lo) / 4 && HI == offsetof(MIPSState, hi) / 4);
++static_assert(FCR31 == offsetof(MIPSState, fcr31) / 4 && FPCOND == offsetof(MIPSState, fpcond) / 4);
++static_assert(LLBIT == offsetof(MIPSState, llBit) / 4 && DOWNCOUNT < WORDS);
++static_assert(CC == offsetof(MIPSState, vfpuCtrl) / 4 + VFPU_CTRL_CC);
++
++// Where a block's exit goes.
++struct Target {
++	u32 offset;    // The arena offset it had, or 0 if it isn't compiled
++	int function;  // In this module, or -1
++	u32 slot;
++};
++
++struct Space {
++	u32 base;
++	u32 shadow;
++	u32 arena;
++};
++
++// Translates one block. Registers live in locals between the instructions, and go to the MIPSState before
++// every exit and every call that may look at them.
++class BlockCompiler {
++public:
++	template <class Resolve>
++	BlockCompiler(const Space &space, Resolve resolve) : space_(space), resolve_(resolve) {}
++
++	// Appends the function to the code section. False if the block has to stay in the interpreter.
++	bool Compile(const IRInst *insts, int count, Bytes *out) {
++		for (int i = 0; i < count && !ended_; i++) {
++			if (!Instruction(insts + i))
++				return false;
++		}
++		if (!ended_)
++			return false;
++		Emit(UNREACHABLE);
++		Emit(END);
++		Bytes locals;
++		locals.Unsigned((u32)localTypes_.size());
++		for (u8 type : localTypes_) {
++			locals.push_back(1);
++			locals.push_back(type);
++		}
++		out->Unsigned((u32)(locals.size() + code_.size()));
++		out->Append(locals);
++		out->Append(code_);
++		return true;
++	}
++
++private:
++	struct Cached {
++		int local = 0;  // 0 is the parameter, so never a register.
++		bool valid = false;
++		bool dirty = false;
++	};
++
++	void Emit(u8 op) { code_.push_back(op); }
++	void Simd(u32 op) { Emit(SIMD); code_.Unsigned(op); }
++	void Const(u32 value) { Emit(I32_CONST); code_.Signed((s32)value); }
++	void ConstF(u32 bits) { Emit(F32_CONST); code_.Word(bits); }
++	void ConstV(u32 a, u32 b, u32 c, u32 d) { Simd(V_CONST); code_.Word(a); code_.Word(b); code_.Word(c); code_.Word(d); }
++	void Get(int local) { Emit(LOCAL_GET); code_.Unsigned(local); }
++	void Set(int local) { Emit(LOCAL_SET); code_.Unsigned(local); }
++	void Tee(int local) { Emit(LOCAL_TEE); code_.Unsigned(local); }
++	void If() { Emit(IF); Emit(VOID); }
++	// Alignment is only a hint, so say 1.
++	void Memory(u8 op, u32 offset) { Emit(op); code_.push_back(0); code_.Unsigned(offset); }
++	void MemoryV(u32 op, u32 offset) { Simd(op); code_.push_back(0); code_.Unsigned(offset); }
++	void Extract(int lane) { Simd(F32X4_EXTRACT); code_.push_back(lane); }
++	void Replace(int lane) { Simd(F32X4_REPLACE); code_.push_back(lane); }
++	// The four source lanes, 4 to 7 being the second operand's.
++	void Shuffle(int a, int b, int c, int d) {
++		Simd(V_SHUFFLE);
++		for (int lane : { a, b, c, d }) {
++			for (int i = 0; i < 4; i++)
++				code_.push_back(lane * 4 + i);
++		}
++	}
++	template <class F>
++	void Call(F *function, Signature signature) {
++		Const((u32)(uintptr_t)function);
++		Emit(CALL_INDIRECT);
++		code_.Unsigned(signature);
++		code_.push_back(0);
++	}
++
++	int NewLocal(Type type) {
++		localTypes_.push_back(type);
++		return (int)localTypes_.size();
++	}
++	int Scratch(Type type, int index = 0) {
++		int &local = scratch_[type == I32 ? 0 : type == I64 ? 1 : type == F32 ? 2 : 3][index];
++		if (!local)
++			local = NewLocal(type);
++		return local;
++	}
++
++	static bool IsTemporary(u32 word) {
++		// IR temporaries never live beyond their block.
++		return (word >= IRTEMP_0 && word < IRREG_VFPU_CTRL_BASE) || (word >= 224 && word < 240);
++	}
++
++	// Integer registers and other words of the MIPSState.
++
++	void GetR(u32 word) {
++		if (word == 0) {
++			Const(0);
++			return;
++		}
++		Cached &reg = words_[word];
++		if (reg.valid) {
++			Get(reg.local);
++			return;
++		}
++		if (!reg.local)
++			reg.local = NewLocal(I32);
++		Get(0);
++		Memory(I32_LOAD, word * 4);
++		Tee(reg.local);
++		reg.valid = true;
++	}
++	void SetR(u32 word) {
++		Cached &reg = words_[word];
++		if (!reg.local)
++			reg.local = NewLocal(I32);
++		Set(reg.local);
++		reg.valid = reg.dirty = true;
++	}
++
++	// Float registers. While a group of four has a valid vector, that has the current value of every lane, and
++	// valid single lanes are clean copies.
++
++	void GetF(u32 f) {
++		Cached &reg = floats_[f];
++		if (reg.valid) {
++			Get(reg.local);
++			return;
++		}
++		if (!reg.local)
++			reg.local = NewLocal(F32);
++		const Cached &vec = vectors_[f / 4];
++		if (vec.valid) {
++			Get(vec.local);
++			Extract(f % 4);
++		} else {
++			Get(0);
++			Memory(F32_LOAD, (FLOATS + f) * 4);
++		}
++		Tee(reg.local);
++		reg.valid = true;
++	}
++	void SetF(u32 f) {
++		Cached &reg = floats_[f];
++		if (!reg.local)
++			reg.local = NewLocal(F32);
++		Set(reg.local);
++		reg.valid = true;
++		Cached &vec = vectors_[f / 4];
++		if (vec.valid) {
++			Get(vec.local);
++			Get(reg.local);
++			Replace(f % 4);
++			Set(vec.local);
++			vec.dirty = true;
++		} else {
++			reg.dirty = true;
++		}
++	}
++	void GetBits(u32 f) {
++		GetF(f);
++		Emit(I32_REINTERPRET_F32);
++	}
++	void SetBits(u32 f) {
++		Emit(F32_REINTERPRET_I32);
++		SetF(f);
++	}
++	void GetV(u32 f) {
++		if (f % 4) {
++			unsupported_ = true;
++			return;
++		}
++		Cached &vec = vectors_[f / 4];
++		if (!vec.valid) {
++			if (!vec.local)
++				vec.local = NewLocal(V128);
++			Get(0);
++			MemoryV(V_LOAD, (FLOATS + f) * 4);
++			for (int i = 0; i < 4; i++) {
++				Cached &lane = floats_[f + i];
++				if (lane.dirty) {
++					Get(lane.local);
++					Replace(i);
++					lane.dirty = false;
++					vec.dirty = true;
++				}
++			}
++			Set(vec.local);
++			vec.valid = true;
++		}
++		Get(vec.local);
++	}
++	void SetV(u32 f) {
++		if (f % 4) {
++			unsupported_ = true;
++			return;
++		}
++		Cached &vec = vectors_[f / 4];
++		if (!vec.local)
++			vec.local = NewLocal(V128);
++		Set(vec.local);
++		vec.valid = vec.dirty = true;
++		for (int i = 0; i < 4; i++)
++			floats_[f + i].valid = floats_[f + i].dirty = false;
++	}
++
++	// Stores what has changed. Doesn't change what's known, so that a conditional exit can use it.
++	void Store(bool temporaries) {
++		for (u32 word = 1; word < WORDS; word++) {
++			if (words_[word].dirty && (temporaries || !IsTemporary(word))) {
++				Get(0);
++				Get(words_[word].local);
++				Memory(I32_STORE, word * 4);
++			}
++		}
++		for (u32 f = 0; f < WORDS - FLOATS; f++) {
++			if (f % 4 == 0 && vectors_[f / 4].dirty && (temporaries || !IsTemporary(FLOATS + f))) {
++				Get(0);
++				Get(vectors_[f / 4].local);
++				MemoryV(V_STORE, (FLOATS + f) * 4);
++			}
++			if (floats_[f].dirty && (temporaries || !IsTemporary(FLOATS + f))) {
++				Get(0);
++				Get(floats_[f].local);
++				Memory(F32_STORE, (FLOATS + f) * 4);
++			}
++		}
++	}
++	void Forget() {
++		for (Cached &reg : words_)
++			reg.valid = reg.dirty = false;
++		for (Cached &reg : floats_)
++			reg.valid = reg.dirty = false;
++		for (Cached &reg : vectors_)
++			reg.valid = reg.dirty = false;
++	}
++
++	void Interpret(const IRInst *inst) {
++		Store(true);
++		Get(0);
++		Const((u32)(uintptr_t)inst);
++		Call(&RunOne, SIG_RUN_ONE);
++		Forget();
++	}
++
++	// Leaves the block. The registers must be stored.
++
++	void Exit(u32 pc) {
++		if (Memory::IsValid4AlignedAddress(pc)) {
++			const Target target = resolve_(pc);
++			if (!target.offset) {
++				Get(0);
++				Const(pc);
++				Emit(RETURN_CALL);
++				code_.Unsigned(0);
++				return;
++			}
++			GetR(DOWNCOUNT);
++			Const(0);
++			Emit(I32_GE_S);
++			// The block there may have been invalidated since. Offsets aren't used again until the cache is cleared.
++			Const(space_.shadow + (pc & Memory::BLOCK_SHADOW_ENTRY_MASK));
++			Memory(I32_LOAD, 0);
++			Const(target.offset);
++			Emit(I32_EQ);
++			Emit(I32_AND);
++			If();
++			Get(0);
++			Const(pc);
++			Memory(I32_STORE, PC * 4);
++			Get(0);
++			if (target.function >= 0) {
++				Emit(RETURN_CALL);
++				code_.Unsigned(target.function);
++			} else {
++				Const(target.slot);
++				Emit(RETURN_CALL_INDIRECT);
++				code_.Unsigned(SIG_BLOCK);
++				code_.push_back(0);
++			}
++			Emit(END);
++		}
++		Const(pc);
++		Emit(RETURN);
++	}
++	// With the condition on the stack.
++	void ExitIf(u32 pc) {
++		If();
++		// In case the exit loads it, which it must not do just inside the condition.
++		const Cached downcount = words_[DOWNCOUNT];
++		Store(false);
++		Exit(pc);
++		words_[DOWNCOUNT].valid = downcount.valid;
++		Emit(END);
++	}
++	void ExitTo(u32 word) {
++		// Loaded before storing, but nothing is stored to it in between.
++		GetR(word);
++		Set(Scratch(I32));
++		Store(false);
++		Get(0);
++		Get(Scratch(I32));
++		Emit(RETURN_CALL);
++		code_.Unsigned(0);
++	}
++
++	// Pushes the address within PSP memory. The host address is a constant offset from there.
++	void Address(const IRInst *inst, bool aligned = false) {
++		GetR(inst->src1);
++		if (inst->constant) {
++			Const(inst->constant);
++			Emit(I32_ADD);
++		}
++		Const(Memory::MEMVIEW32_MASK & (aligned ? ~3 : ~0));
++		Emit(I32_AND);
++	}
++	void Address16(const IRInst *inst) {
++		const int address = Scratch(I32);
++		GetR(inst->src1);
++		Const(inst->constant);
++		Emit(I32_ADD);
++		Tee(address);
++		Const(0xBFA00000);
++		Emit(I32_AND);
++		Const(0x04200000);
++		Emit(I32_EQ);
++		If();
++		Get(address);
++		Call(&Mirrored16, SIG_BLOCK);
++		Set(address);
++		Emit(END);
++		Get(address);
++		Const(Memory::MEMVIEW32_MASK);
++		Emit(I32_AND);
++	}
++	void Load(const IRInst *inst, u8 op) {
++		Address(inst);
++		Memory(op, space_.base);
++		SetR(inst->dest);
++	}
++	void Binary(const IRInst *inst, u8 op) {
++		GetR(inst->src1);
++		GetR(inst->src2);
++		Emit(op);
++		SetR(inst->dest);
++	}
++	void BinaryConst(const IRInst *inst, u8 op, u32 src1) {
++		GetR(src1);
++		Const(inst->constant);
++		Emit(op);
++		SetR(inst->dest);
++	}
++	void ShiftConst(const IRInst *inst, u8 op) {
++		GetR(inst->src1);
++		Const(inst->src2);
++		Emit(op);
++		SetR(inst->dest);
++	}
++	void BinaryF(const IRInst *inst, u8 op) {
++		GetF(inst->src1);
++		GetF(inst->src2);
++		Emit(op);
++		SetF(inst->dest);
++	}
++	void UnaryF(const IRInst *inst, float (*function)(float)) {
++		GetF(inst->src1);
++		Call(function, SIG_F_F);
++		SetF(inst->dest);
++	}
++	void BinaryV(const IRInst *inst, u32 op) {
++		GetV(inst->src1);
++		GetV(inst->src2);
++		Simd(op);
++		SetV(inst->dest);
++	}
++	void ToInt(const IRInst *inst, int mode) {
++		GetF(inst->src1);
++		if (mode < 0)
++			GetR(FCR31);
++		else
++			Const(mode);
++		Call(&ConvertToInt, SIG_I_FI);
++		SetBits(inst->dest);
++	}
++	// Pushes HI and LO as one.
++	void GetHiLo() {
++		GetR(HI);
++		Emit(I64_EXTEND_I32_U);
++		Emit(I64_CONST);
++		code_.Signed(32);
++		Emit(I64_SHL);
++		GetR(LO);
++		Emit(I64_EXTEND_I32_U);
++		Emit(I64_OR);
++	}
++	void Multiply(const IRInst *inst, u8 extend, u8 accumulate) {
++		if (accumulate)
++			GetHiLo();
++		GetR(inst->src1);
++		Emit(extend);
++		GetR(inst->src2);
++		Emit(extend);
++		Emit(I64_MUL);
++		if (accumulate)
++			Emit(accumulate);
++		Tee(Scratch(I64));
++		Emit(I32_WRAP_I64);
++		SetR(LO);
++		Get(Scratch(I64));
++		Emit(I64_CONST);
++		code_.Signed(32);
++		Emit(I64_SHR_U);
++		Emit(I32_WRAP_I64);
++		SetR(HI);
++	}
++	void Divide(const IRInst *inst, bool isSigned) {
++		const int a = Scratch(I32, 0), b = Scratch(I32, 1), lo = Scratch(I32, 2), hi = Scratch(I32, 3);
++		GetR(inst->src1);
++		Set(a);
++		GetR(inst->src2);
++		Tee(b);
++		Emit(I32_EQZ);
++		If();
++		if (isSigned) {
++			Const(1);
++			Const(-1);
++			Get(a);
++			Const(0);
++			Emit(I32_LT_S);
++		} else {
++			Const(0xFFFF);
++			Const(-1);
++			Get(a);
++			Const(0xFFFF);
++			Emit(I32_LE_U);
++		}
++		Emit(SELECT);
++		Set(lo);
++		Get(a);
++		Set(hi);
++		Emit(ELSE);
++		if (isSigned) {
++			// The one overflow, which would trap.
++			Get(a);
++			Const(0x80000000);
++			Emit(I32_EQ);
++			Get(b);
++			Const(-1);
++			Emit(I32_EQ);
++			Emit(I32_AND);
++			If();
++			Const(0x80000000);
++			Set(lo);
++			Const(0);
++			Set(hi);
++			Emit(ELSE);
++		}
++		Get(a);
++		Get(b);
++		Emit(isSigned ? I32_DIV_S : I32_DIV_U);
++		Set(lo);
++		Get(a);
++		Get(b);
++		Emit(isSigned ? I32_REM_S : I32_REM_U);
++		Set(hi);
++		if (isSigned)
++			Emit(END);
++		Emit(END);
++		Get(lo);
++		SetR(LO);
++		Get(hi);
++		SetR(HI);
++	}
++	// LWL, LWR, SWL and SWR. Leaves the shift in bits in scratch 1.
++	void ShiftOf(const IRInst *inst) {
++		GetR(inst->src1);
++		Const(inst->constant);
++		Emit(I32_ADD);
++		Tee(Scratch(I32));
++		Const(3);
++		Emit(I32_AND);
++		Const(3);
++		Emit(I32_SHL);
++		Set(Scratch(I32, 1));
++		Get(Scratch(I32));
++		Const(Memory::MEMVIEW32_MASK & ~3);
++		Emit(I32_AND);
++		Set(Scratch(I32));
++	}
++	// Pushes the shift, or 24 minus it.
++	void Shift(bool inverse) {
++		if (inverse)
++			Const(24);
++		Get(Scratch(I32, 1));
++		if (inverse)
++			Emit(I32_SUB);
++	}
++	void LoadPart(const IRInst *inst, u32 mask, u8 maskOp, u8 valueOp, bool left) {
++		ShiftOf(inst);
++		GetR(inst->dest);
++		Const(mask);
++		Shift(!left);
++		Emit(maskOp);
++		Emit(I32_AND);
++		Get(Scratch(I32));
++		Memory(I32_LOAD, space_.base);
++		Shift(left);
++		Emit(valueOp);
++		Emit(I32_OR);
++		SetR(inst->dest);
++	}
++	void StorePart(const IRInst *inst, u32 mask, u8 maskOp, u8 valueOp, bool left) {
++		ShiftOf(inst);
++		Get(Scratch(I32));
++		GetR(inst->src3);
++		Shift(left);
++		Emit(valueOp);
++		Get(Scratch(I32));
++		Memory(I32_LOAD, space_.base);
++		Const(mask);
++		Shift(!left);
++		Emit(maskOp);
++		Emit(I32_AND);
++		Emit(I32_OR);
++		Memory(I32_STORE, space_.base);
++	}
++	// vfpu_minmax_key() of the float bits in a local.
++	void MinMaxKey(int bits) {
++		Const(0);
++		Get(bits);
++		Get(bits);
++		Const(31);
++		Emit(I32_SHR_S);
++		Const(1);
++		Emit(I32_SHR_U);
++		Emit(I32_XOR);
++		Get(bits);
++		Const(0x7F800000);
++		Emit(I32_AND);
++		Emit(I32_EQZ);
++		Emit(SELECT);
++	}
++	void MinMax(const IRInst *inst, u8 compare) {
++		const int a = Scratch(I32, 0), b = Scratch(I32, 1);
++		GetBits(inst->src1);
++		Set(a);
++		GetBits(inst->src2);
++		Set(b);
++		Get(a);
++		Get(b);
++		MinMaxKey(a);
++		MinMaxKey(b);
++		Emit(compare);
++		Emit(SELECT);
++		SetBits(inst->dest);
++	}
++	void MinMaxKeyV(int v) {
++		Get(v);
++		Get(v);
++		Const(31);
++		Simd(I32X4_SHR_S);
++		Const(1);
++		Simd(I32X4_SHR_U);
++		Simd(V_XOR);
++		Get(v);
++		ConstV(0x7F800000, 0x7F800000, 0x7F800000, 0x7F800000);
++		Simd(V_AND);
++		ConstV(0, 0, 0, 0);
++		Simd(I32X4_EQ);
++		Simd(V_ANDNOT);
++	}
++	void MinMaxV(const IRInst *inst, u32 compare) {
++		const int a = Scratch(V128, 0), b = Scratch(V128, 1);
++		GetV(inst->src1);
++		Set(a);
++		GetV(inst->src2);
++		Set(b);
++		Get(a);
++		Get(b);
++		MinMaxKeyV(a);
++		MinMaxKeyV(b);
++		Simd(compare);
++		Simd(V_BITSELECT);
++		SetV(inst->dest);
++	}
++	void CompareV(const IRInst *inst, u32 compare) {
++		GetV(inst->src1);
++		GetV(inst->src2);
++		Simd(compare);
++		ConstV(0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000);
++		Simd(V_AND);
++		SetV(inst->dest);
++	}
++	void Clamp(const IRInst *inst, u32 low) {
++		const u32 high = 0x3F800000;
++		const int v = Scratch(F32);
++		GetF(inst->src1);
++		Set(v);
++		ConstF(high);
++		ConstF(low);
++		Get(v);
++		Get(v);
++		ConstF(low);
++		Emit(F32_LE);
++		Emit(SELECT);
++		Get(v);
++		ConstF(high);
++		Emit(F32_GE);
++		Emit(SELECT);
++		SetF(inst->dest);
++	}
++	void Compare(const IRInst *inst) {
++		const u32 a = inst->src1, b = inst->src2;
++		auto is = [&](u8 op) { GetF(a); GetF(b); Emit(op); };
++		switch (inst->dest) {
++		case IRFpCompareMode::False: Const(0); break;
++		case IRFpCompareMode::EitherUnordered:
++		case IRFpCompareMode::EqualUnordered:
++			GetF(a);
++			GetF(a);
++			Emit(F32_NE);
++			GetF(b);
++			GetF(b);
++			Emit(F32_NE);
++			Emit(I32_OR);
++			if (inst->dest == IRFpCompareMode::EqualUnordered) {
++				is(F32_EQ);
++				Emit(I32_OR);
++			}
++			break;
++		case IRFpCompareMode::EqualOrdered: is(F32_EQ); break;
++		case IRFpCompareMode::LessEqualOrdered: is(F32_LE); break;
++		case IRFpCompareMode::LessEqualUnordered: is(F32_GT); Emit(I32_EQZ); break;
++		case IRFpCompareMode::LessOrdered: is(F32_LT); break;
++		case IRFpCompareMode::LessUnordered: is(F32_GE); Emit(I32_EQZ); break;
++		default: unsupported_ = true; return;
++		}
++		SetR(FPCOND);
++	}
++	void CompareBit(const IRInst *inst) {
++		const int bit = inst->dest >> 4;
++		GetR(CC);
++		Const(~(1 << bit));
++		Emit(I32_AND);
++		const u32 a = inst->src1, b = inst->src2;
++		auto is = [&](u8 op) { GetF(a); GetF(b); Emit(op); };
++		auto bits = [&](u32 mask, u8 op) { GetBits(a); Const(mask); Emit(I32_AND); Const(0x7F800000); Emit(op); };
++		switch (inst->dest & 0xF) {
++		case VC_EQ: is(F32_EQ); break;
++		case VC_NE: is(F32_NE); break;
++		case VC_LT: is(F32_LT); break;
++		case VC_LE: is(F32_LE); break;
++		case VC_GT: is(F32_GT); break;
++		case VC_GE: is(F32_GE); break;
++		case VC_EZ: GetF(a); ConstF(0); Emit(F32_EQ); break;
++		case VC_NZ: GetF(a); ConstF(0); Emit(F32_NE); break;
++		case VC_EN: GetF(a); GetF(a); Emit(F32_NE); break;
++		case VC_NN: GetF(a); GetF(a); Emit(F32_EQ); break;
++		case VC_EI: bits(0x7FFFFFFF, I32_EQ); break;
++		case VC_NI: bits(0x7FFFFFFF, I32_NE); break;
++		case VC_ES: bits(0x7F800000, I32_EQ); break;
++		case VC_NS: bits(0x7F800000, I32_NE); break;
++		case VC_TR: Const(1); break;
++		default: Const(0); break;
++		}
++		Const(bit);
++		Emit(I32_SHL);
++		Emit(I32_OR);
++		SetR(CC);
++	}
++	// Pushes 1 << bit where the bits in the local are set as wanted.
++	void BitIf(int bits, u32 mask, u32 wanted, u8 compare, int bit) {
++		Get(bits);
++		Const(mask);
++		Emit(I32_AND);
++		Const(wanted);
++		Emit(compare);
++		Const(bit);
++		Emit(I32_SHL);
++	}
++
++	bool Instruction(const IRInst *inst) {
++		switch (inst->op) {
++		case IROp::SetConst: Const(inst->constant); SetR(inst->dest); break;
++		case IROp::SetConstF: ConstF(inst->constant); SetF(inst->dest); break;
++		case IROp::Mov: GetR(inst->src1); SetR(inst->dest); break;
++		case IROp::Add: Binary(inst, I32_ADD); break;
++		case IROp::Sub: Binary(inst, I32_SUB); break;
++		case IROp::And: Binary(inst, I32_AND); break;
++		case IROp::Or: Binary(inst, I32_OR); break;
++		case IROp::Xor: Binary(inst, I32_XOR); break;
++		case IROp::Slt: Binary(inst, I32_LT_S); break;
++		case IROp::SltU: Binary(inst, I32_LT_U); break;
++		// Wasm's shifts use the low five bits too.
++		case IROp::Shl: Binary(inst, I32_SHL); break;
++		case IROp::Shr: Binary(inst, I32_SHR_U); break;
++		case IROp::Sar: Binary(inst, I32_SHR_S); break;
++		case IROp::Ror: Binary(inst, I32_ROTR); break;
++		case IROp::AddConst: BinaryConst(inst, I32_ADD, inst->src1); break;
++		case IROp::OptAddConst: BinaryConst(inst, I32_ADD, inst->dest); break;
++		case IROp::SubConst: BinaryConst(inst, I32_SUB, inst->src1); break;
++		case IROp::AndConst: BinaryConst(inst, I32_AND, inst->src1); break;
++		case IROp::OptAndConst: BinaryConst(inst, I32_AND, inst->dest); break;
++		case IROp::OrConst: BinaryConst(inst, I32_OR, inst->src1); break;
++		case IROp::OptOrConst: BinaryConst(inst, I32_OR, inst->dest); break;
++		case IROp::XorConst: BinaryConst(inst, I32_XOR, inst->src1); break;
++		case IROp::SltConst: BinaryConst(inst, I32_LT_S, inst->src1); break;
++		case IROp::SltUConst: BinaryConst(inst, I32_LT_U, inst->src1); break;
++		case IROp::ShlImm: ShiftConst(inst, I32_SHL); break;
++		case IROp::ShrImm: ShiftConst(inst, I32_SHR_U); break;
++		case IROp::SarImm: ShiftConst(inst, I32_SHR_S); break;
++		case IROp::RorImm: ShiftConst(inst, I32_ROTR); break;
++		case IROp::Neg: Const(0); GetR(inst->src1); Emit(I32_SUB); SetR(inst->dest); break;
++		case IROp::Not: GetR(inst->src1); Const(-1); Emit(I32_XOR); SetR(inst->dest); break;
++		case IROp::Ext8to32: GetR(inst->src1); Emit(I32_EXTEND8_S); SetR(inst->dest); break;
++		case IROp::Ext16to32: GetR(inst->src1); Emit(I32_EXTEND16_S); SetR(inst->dest); break;
++		case IROp::Clz: GetR(inst->src1); Emit(I32_CLZ); SetR(inst->dest); break;
++		case IROp::BSwap16:
++		case IROp::BSwap32:
++			GetR(inst->src1);
++			Const(0xFF00FF00);
++			Emit(I32_AND);
++			Const(8);
++			Emit(inst->op == IROp::BSwap16 ? I32_SHR_U : I32_ROTL);
++			GetR(inst->src1);
++			Const(0x00FF00FF);
++			Emit(I32_AND);
++			Const(8);
++			Emit(inst->op == IROp::BSwap16 ? I32_SHL : I32_ROTR);
++			Emit(I32_OR);
++			SetR(inst->dest);
++			break;
++		case IROp::MovZ:
++		case IROp::MovNZ:
++			GetR(inst->op == IROp::MovZ ? inst->dest : inst->src2);
++			GetR(inst->op == IROp::MovZ ? inst->src2 : inst->dest);
++			GetR(inst->src1);
++			Emit(SELECT);
++			SetR(inst->dest);
++			break;
++		case IROp::Max:
++		case IROp::Min:
++			GetR(inst->src1);
++			GetR(inst->src2);
++			GetR(inst->src1);
++			GetR(inst->src2);
++			Emit(inst->op == IROp::Max ? I32_GT_S : I32_LT_S);
++			Emit(SELECT);
++			SetR(inst->dest);
++			break;
++
++		case IROp::MtLo: GetR(inst->src1); SetR(LO); break;
++		case IROp::MtHi: GetR(inst->src1); SetR(HI); break;
++		case IROp::MfLo: GetR(LO); SetR(inst->dest); break;
++		case IROp::MfHi: GetR(HI); SetR(inst->dest); break;
++		case IROp::Mult: Multiply(inst, I64_EXTEND_I32_S, 0); break;
++		case IROp::MultU: Multiply(inst, I64_EXTEND_I32_U, 0); break;
++		case IROp::Madd: Multiply(inst, I64_EXTEND_I32_S, I64_ADD); break;
++		case IROp::MaddU: Multiply(inst, I64_EXTEND_I32_U, I64_ADD); break;
++		case IROp::Msub: Multiply(inst, I64_EXTEND_I32_S, I64_SUB); break;
++		case IROp::MsubU: Multiply(inst, I64_EXTEND_I32_U, I64_SUB); break;
++		case IROp::Div: Divide(inst, true); break;
++		case IROp::DivU: Divide(inst, false); break;
++
++		case IROp::Load8: Load(inst, I32_LOAD8_U); break;
++		case IROp::Load8Ext: Load(inst, I32_LOAD8_S); break;
++		case IROp::Load16: Address16(inst); Memory(I32_LOAD16_U, space_.base); SetR(inst->dest); break;
++		case IROp::Load16Ext: Address16(inst); Memory(I32_LOAD16_S, space_.base); SetR(inst->dest); break;
++		case IROp::Load32: Load(inst, I32_LOAD); break;
++		case IROp::LoadFloat: Address(inst); Memory(F32_LOAD, space_.base); SetF(inst->dest); break;
++		case IROp::LoadVec4: Address(inst); MemoryV(V_LOAD, space_.base); SetV(inst->dest); break;
++		case IROp::Store8: Address(inst); GetR(inst->src3); Memory(I32_STORE8, space_.base); break;
++		case IROp::Store16: Address16(inst); GetR(inst->src3); Memory(I32_STORE16, space_.base); break;
++		case IROp::Store32: Address(inst); GetR(inst->src3); Memory(I32_STORE, space_.base); break;
++		case IROp::StoreFloat: Address(inst); GetF(inst->src3); Memory(F32_STORE, space_.base); break;
++		case IROp::StoreVec4: Address(inst); GetV(inst->src3); MemoryV(V_STORE, space_.base); break;
++		case IROp::Load32Left: LoadPart(inst, 0x00FFFFFF, I32_SHR_U, I32_SHL, true); break;
++		case IROp::Load32Right: LoadPart(inst, 0xFFFFFF00, I32_SHL, I32_SHR_U, false); break;
++		case IROp::Store32Left: StorePart(inst, 0xFFFFFF00, I32_SHL, I32_SHR_U, true); break;
++		case IROp::Store32Right: StorePart(inst, 0x00FFFFFF, I32_SHR_U, I32_SHL, false); break;
++
++		case IROp::FAdd: BinaryF(inst, F32_ADD); break;
++		case IROp::FSub: BinaryF(inst, F32_SUB); break;
++		case IROp::FDiv: BinaryF(inst, F32_DIV); break;
++		case IROp::FMul: {
++			// Zero times infinity gives a positive NaN on the PSP, and either one on the host.
++			const int result = Scratch(F32);
++			GetF(inst->src1);
++			GetF(inst->src2);
++			Emit(F32_MUL);
++			Tee(result);
++			Get(result);
++			Emit(F32_NE);
++			GetF(inst->src1);
++			GetF(inst->src1);
++			Emit(F32_EQ);
++			Emit(I32_AND);
++			GetF(inst->src2);
++			GetF(inst->src2);
++			Emit(F32_EQ);
++			Emit(I32_AND);
++			If();
++			ConstF(0x7FC00000);
++			Set(result);
++			Emit(END);
++			Get(result);
++			SetF(inst->dest);
++			break;
++		}
++		case IROp::FMin: MinMax(inst, I32_LT_S); break;
++		case IROp::FMax: MinMax(inst, I32_GT_S); break;
++		case IROp::FMov: GetF(inst->src1); SetF(inst->dest); break;
++		case IROp::FNeg: GetF(inst->src1); Emit(F32_NEG); SetF(inst->dest); break;
++		case IROp::FAbs: GetF(inst->src1); Emit(F32_ABS); SetF(inst->dest); break;
++		case IROp::FSqrt:
++			ConstF(0x7FC00000);
++			GetF(inst->src1);
++			Emit(F32_SQRT);
++			GetF(inst->src1);
++			ConstF(0);
++			Emit(F32_LT);
++			Emit(SELECT);
++			SetF(inst->dest);
++			break;
++		case IROp::FSign:
++			Const(0);
++			GetBits(inst->src1);
++			Const(0x80000000);
++			Emit(I32_AND);
++			Const(0x3F800000);
++			Emit(I32_OR);
++			GetBits(inst->src1);
++			Const(0x7F800000);
++			Emit(I32_AND);
++			Emit(I32_EQZ);
++			Emit(SELECT);
++			SetBits(inst->dest);
++			break;
++		case IROp::FSat0_1: Clamp(inst, 0); break;
++		case IROp::FSatMinus1_1: Clamp(inst, 0xBF800000); break;
++		case IROp::FRound: ToInt(inst, (int)IRRoundMode::RINT_0); break;
++		case IROp::FCeil: ToInt(inst, (int)IRRoundMode::CEIL_2); break;
++		case IROp::FFloor: ToInt(inst, (int)IRRoundMode::FLOOR_3); break;
++		case IROp::FCvtWS: ToInt(inst, -1); break;
++		case IROp::FTrunc:
++			Const(0x7FFFFFFF);
++			GetF(inst->src1);
++			Emit(SATURATING);
++			Emit(0);  // i32.trunc_sat_f32_s
++			GetF(inst->src1);
++			GetF(inst->src1);
++			Emit(F32_NE);
++			Emit(SELECT);
++			SetBits(inst->dest);
++			break;
++		case IROp::FCvtSW: GetBits(inst->src1); Emit(F32_CONVERT_I32_S); SetF(inst->dest); break;
++		case IROp::FCvtScaledSW:
++			GetBits(inst->src1);
++			Emit(F32_CONVERT_I32_S);
++			ConstF((127 - (inst->src2 & 0x1F)) << 23);
++			Emit(F32_MUL);
++			SetF(inst->dest);
++			break;
++		case IROp::FMovFromGPR: GetR(inst->src1); SetBits(inst->dest); break;
++		case IROp::OptFCvtSWFromGPR: GetR(inst->src1); Emit(F32_CONVERT_I32_S); SetF(inst->dest); break;
++		case IROp::FMovToGPR: GetBits(inst->src1); SetR(inst->dest); break;
++		case IROp::OptFMovToGPRShr8: GetBits(inst->src1); Const(8); Emit(I32_SHR_U); SetR(inst->dest); break;
++		case IROp::FpCondFromReg: GetR(inst->src1); SetR(FPCOND); break;
++		case IROp::FpCondToReg: GetR(FPCOND); SetR(inst->dest); break;
++		case IROp::VfpuCtrlToReg: GetR(IRREG_VFPU_CTRL_BASE + inst->src1); SetR(inst->dest); break;
++		case IROp::SetCtrlVFPU: Const(inst->constant); SetR(IRREG_VFPU_CTRL_BASE + inst->dest); break;
++		case IROp::SetCtrlVFPUReg: GetR(inst->src1); SetR(IRREG_VFPU_CTRL_BASE + inst->dest); break;
++		case IROp::SetCtrlVFPUFReg: GetBits(inst->src1); SetR(IRREG_VFPU_CTRL_BASE + inst->dest); break;
++		case IROp::FCmp: Compare(inst); break;
++
++		case IROp::FCmovVfpuCC:
++			GetF(inst->src1);
++			GetF(inst->dest);
++			GetR(CC);
++			Const(inst->src2 & 0xF);
++			Emit(I32_SHR_U);
++			Const(1);
++			Emit(I32_AND);
++			if (!(inst->src2 >> 7))
++				Emit(I32_EQZ);
++			Emit(SELECT);
++			SetF(inst->dest);
++			break;
++		case IROp::FCmpVfpuBit: CompareBit(inst); break;
++		case IROp::FCmpVfpuAggregate: {
++			const int cc = Scratch(I32);
++			GetR(CC);
++			Tee(cc);
++			Const(~0x30);
++			Emit(I32_AND);
++			BitIf(cc, inst->dest, 0, I32_NE, 4);
++			Emit(I32_OR);
++			BitIf(cc, inst->dest, inst->dest, I32_EQ, 5);
++			Emit(I32_OR);
++			SetR(CC);
++			break;
++		}
++		case IROp::Vec4CmpVfpu: {
++			u32 compare;
++			switch (inst->dest) {
++			case VC_EQ: compare = F32X4_EQ; break;
++			case VC_NE: compare = F32X4_NE; break;
++			case VC_LT: compare = F32X4_LT; break;
++			case VC_LE: compare = F32X4_LE; break;
++			case VC_GT: compare = F32X4_GT; break;
++			default: compare = F32X4_GE; break;
++			}
++			const int bits = Scratch(I32);
++			GetV(inst->src1);
++			GetV(inst->src2);
++			Simd(compare);
++			Simd(I32X4_BITMASK);
++			Tee(bits);
++			GetR(CC);
++			Const(~0x3F);
++			Emit(I32_AND);
++			Emit(I32_OR);
++			BitIf(bits, 0xF, 0, I32_NE, 4);
++			Emit(I32_OR);
++			BitIf(bits, 0xF, 0xF, I32_EQ, 5);
++			Emit(I32_OR);
++			SetR(CC);
++			break;
++		}
++
++		case IROp::Vec4Init: {
++			const u32 one = 0x3F800000, minusOne = 0xBF800000;
++			switch ((Vec4Init)inst->src1) {
++			case Vec4Init::AllZERO: ConstV(0, 0, 0, 0); break;
++			case Vec4Init::AllONE: ConstV(one, one, one, one); break;
++			case Vec4Init::AllMinusONE: ConstV(minusOne, minusOne, minusOne, minusOne); break;
++			case Vec4Init::Set_1000: ConstV(one, 0, 0, 0); break;
++			case Vec4Init::Set_0100: ConstV(0, one, 0, 0); break;
++			case Vec4Init::Set_0010: ConstV(0, 0, one, 0); break;
++			case Vec4Init::Set_0001: ConstV(0, 0, 0, one); break;
++			default: return false;
++			}
++			SetV(inst->dest);
++			break;
++		}
++		case IROp::Vec4Shuffle:
++			GetV(inst->src1);
++			GetV(inst->src1);
++			Shuffle(Vec4ShuffleLane(inst->src2, 0), Vec4ShuffleLane(inst->src2, 1), Vec4ShuffleLane(inst->src2, 2), Vec4ShuffleLane(inst->src2, 3));
++			SetV(inst->dest);
++			break;
++		case IROp::Vec4Blend: {
++			auto lane = [&](int i) { return i + ((inst->constant >> i) & 1) * 4; };
++			GetV(inst->src1);
++			GetV(inst->src2);
++			Shuffle(lane(0), lane(1), lane(2), lane(3));
++			SetV(inst->dest);
++			break;
++		}
++		case IROp::Vec4Mov: GetV(inst->src1); SetV(inst->dest); break;
++		case IROp::Vec4Add: BinaryV(inst, F32X4_ADD); break;
++		case IROp::Vec4Sub: BinaryV(inst, F32X4_SUB); break;
++		case IROp::Vec4Mul: BinaryV(inst, F32X4_MUL); break;
++		case IROp::Vec4Div: BinaryV(inst, F32X4_DIV); break;
++		case IROp::Vec4Scale: GetV(inst->src1); GetF(inst->src2); Simd(F32X4_SPLAT); Simd(F32X4_MUL); SetV(inst->dest); break;
++		case IROp::Vec4Neg: GetV(inst->src1); Simd(F32X4_NEG); SetV(inst->dest); break;
++		case IROp::Vec4Abs: GetV(inst->src1); Simd(F32X4_ABS); SetV(inst->dest); break;
++		case IROp::Vec4Min: MinMaxV(inst, I32X4_LT_S); break;
++		case IROp::Vec4Max: MinMaxV(inst, I32X4_GT_S); break;
++		case IROp::Vec4Slt: CompareV(inst, F32X4_LT); break;
++		case IROp::Vec4Sge: CompareV(inst, F32X4_GE); break;
++		case IROp::Vec4CvtScaledSW:
++			GetV(inst->src1);
++			Simd(F32X4_CONVERT_I32X4_S);
++			ConstF((127 - (inst->src2 & 0x1F)) << 23);
++			Simd(F32X4_SPLAT);
++			Simd(F32X4_MUL);
++			SetV(inst->dest);
++			break;
++		case IROp::Vec4VfpuDot: GetV(inst->src1); GetV(inst->src2); Call(&Dot, SIG_F_VV); SetF(inst->dest); break;
++		case IROp::Vec4VfpuCross: GetV(inst->src1); GetV(inst->src2); Call(&Cross, SIG_V_VV); SetV(inst->dest); break;
++		case IROp::Vec4VfpuMultiDot:
++			if (inst->src1 % 4 || inst->src2 % 4 || inst->dest % 4) {
++				Interpret(inst);
++				break;
++			}
++			for (int i = 0; i < 4; i++) {
++				if ((inst->constant & IRMULTIDOT_TRANSPOSED) || i < IRMULTIDOT_TERMS(inst->constant))
++					GetV(inst->src1 + i * 4);
++				else
++					ConstV(0, 0, 0, 0);
++			}
++			GetV(inst->src2);
++			Const(inst->constant);
++			Call(&MultiDot, SIG_MULTI_DOT);
++			SetV(inst->dest);
++			break;
++		case IROp::Vec2Unpack16To31:
++		case IROp::Vec2Unpack16To32: {
++			const int shift = inst->op == IROp::Vec2Unpack16To31 ? 1 : 0;
++			const int bits = Scratch(I32);
++			GetBits(inst->src1);
++			Set(bits);
++			Get(bits);
++			Const(16);
++			Emit(I32_SHL);
++			Const(shift);
++			Emit(I32_SHR_U);
++			SetBits(inst->dest);
++			Get(bits);
++			Const(0xFFFF0000);
++			Emit(I32_AND);
++			Const(shift);
++			Emit(I32_SHR_U);
++			SetBits(inst->dest + 1);
++			break;
++		}
++		case IROp::Vec2Pack32To16:
++			GetBits(inst->src1);
++			Const(16);
++			Emit(I32_SHR_U);
++			GetBits(inst->src1 + 1);
++			Const(0xFFFF0000);
++			Emit(I32_AND);
++			Emit(I32_OR);
++			SetBits(inst->dest);
++			break;
++
++		case IROp::FSin: UnaryF(inst, &vfpu_sin); break;
++		case IROp::FCos: UnaryF(inst, &vfpu_cos); break;
++		case IROp::FRSqrt: UnaryF(inst, &vfpu_rsqrt); break;
++		case IROp::FRecip: UnaryF(inst, &vfpu_rcp); break;
++		case IROp::FAsin: UnaryF(inst, &vfpu_asin); break;
++		case IROp::FVSqrt: UnaryF(inst, &vfpu_sqrt); break;
++		case IROp::FExp2: UnaryF(inst, &vfpu_exp2); break;
++		case IROp::FLog2: UnaryF(inst, &vfpu_log2); break;
++
++		// There are no rounding modes in WebAssembly.
++		case IROp::ApplyRoundingMode:
++		case IROp::RestoreRoundingMode:
++		case IROp::UpdateRoundingMode:
++		case IROp::Nop:
++			break;
++
++		case IROp::Downcount: BinaryDowncount(inst->constant); break;
++		case IROp::SetPC: GetR(inst->src1); SetR(PC); break;
++		case IROp::SetPCConst: Const(inst->constant); SetR(PC); break;
++
++		case IROp::ExitToConst:
++			LoadDowncount();
++			Store(false);
++			Exit(inst->constant);
++			ended_ = true;
++			break;
++		case IROp::ExitToReg: ExitTo(inst->src1); ended_ = true; break;
++		case IROp::ExitToPC: ExitTo(PC); ended_ = true; break;
++		case IROp::OptExitToConstIfEqElse:
++		case IROp::OptExitToConstIfNeqElse:
++		case IROp::OptExitToConstIfGtZElse:
++		case IROp::OptExitToConstIfGeZElse:
++		case IROp::OptExitToConstIfLtZElse:
++		case IROp::OptExitToConstIfLeZElse:
++			LoadDowncount();
++			Condition(inst);
++			ExitIf(inst->constant);
++			Store(false);
++			Exit(inst[1].constant);
++			ended_ = true;
++			break;
++		case IROp::ExitToConstIfEq:
++		case IROp::ExitToConstIfNeq:
++		case IROp::ExitToConstIfGtZ:
++		case IROp::ExitToConstIfGeZ:
++		case IROp::ExitToConstIfLtZ:
++		case IROp::ExitToConstIfLeZ:
++			LoadDowncount();
++			Condition(inst);
++			ExitIf(inst->constant);
++			break;
++
++		// These can stop the block halfway.
++		case IROp::Break:
++		case IROp::Breakpoint:
++		case IROp::MemoryCheck:
++		case IROp::ValidateAddress8:
++		case IROp::ValidateAddress16:
++		case IROp::ValidateAddress32:
++		case IROp::ValidateAddress128:
++		case IROp::ExitToConstIfFpTrue:
++		case IROp::ExitToConstIfFpFalse:
++		case IROp::Bad:
++			return false;
++
++		default:
++			Interpret(inst);
++			break;
++		}
++		return !unsupported_;
++	}
++
++	void BinaryDowncount(u32 cycles) {
++		GetR(DOWNCOUNT);
++		Const(cycles);
++		Emit(I32_SUB);
++		SetR(DOWNCOUNT);
++	}
++	// So that exits find it in a local.
++	void LoadDowncount() {
++		if (!words_[DOWNCOUNT].valid) {
++			GetR(DOWNCOUNT);
++			Set(words_[DOWNCOUNT].local);
++		}
++	}
++	void Condition(const IRInst *inst) {
++		GetR(inst->src1);
++		switch (inst->op) {
++		case IROp::OptExitToConstIfEqElse: case IROp::ExitToConstIfEq: GetR(inst->src2); Emit(I32_EQ); return;
++		case IROp::OptExitToConstIfNeqElse: case IROp::ExitToConstIfNeq: GetR(inst->src2); Emit(I32_NE); return;
++		default: break;
++		}
++		Const(0);
++		switch (inst->op) {
++		case IROp::OptExitToConstIfGtZElse: case IROp::ExitToConstIfGtZ: Emit(I32_GT_S); break;
++		case IROp::OptExitToConstIfGeZElse: case IROp::ExitToConstIfGeZ: Emit(I32_GE_S); break;
++		case IROp::OptExitToConstIfLtZElse: case IROp::ExitToConstIfLtZ: Emit(I32_LT_S); break;
++		default: Emit(I32_LE_S); break;
++		}
++	}
++
++	const Space space_;
++	std::function<Target(u32)> resolve_;
++	Bytes code_;
++	std::vector<u8> localTypes_;
++	Cached words_[WORDS];
++	Cached floats_[WORDS - FLOATS];
++	Cached vectors_[(WORDS - FLOATS) / 4];
++	int scratch_[4][4]{};
++	bool unsupported_ = false;
++	bool ended_ = false;
++};
++
++// Function 0 of every module, (mips, pc) -> pc: goes on to the block at an address, like IR_EXIT in the
++// interpreter. Returns the address if the block isn't compiled or downcount ran out.
++Bytes DispatchFunction(const Space &space) {
++	Bytes code;
++	auto get = [&](int local) { code.push_back(LOCAL_GET); code.Unsigned(local); };
++	auto constant = [&](u32 value) { code.push_back(I32_CONST); code.Signed((s32)value); };
++	auto memory = [&](u8 op, u32 offset) { code.push_back(op); code.push_back(0); code.Unsigned(offset); };
++	auto returnUnless = [&] { code.insert(code.end(), { I32_EQZ, IF, VOID, LOCAL_GET, 1, RETURN, END }); };
++	code.insert(code.end(), { 1, 1, I32 });  // One more local, 2
++	get(0);
++	memory(I32_LOAD, DOWNCOUNT * 4);
++	constant(0);
++	code.push_back(I32_GE_S);
++	// Only RAM. The dispatcher outside knows the rest.
++	get(1);
++	constant(0x3E000003);
++	code.push_back(I32_AND);
++	constant(0x08000000);
++	code.push_back(I32_EQ);
++	code.push_back(I32_AND);
++	returnUnless();
++	get(1);
++	constant(Memory::BLOCK_SHADOW_ENTRY_MASK);
++	code.push_back(I32_AND);
++	memory(I32_LOAD, space.shadow);
++	code.insert(code.end(), { LOCAL_TEE, 2 });
++	constant(Memory::BLOCK_SHADOW_HOOK_NO_JIT);
++	code.push_back(I32_LE_U);
++	code.push_back(I32_EQZ);
++	returnUnless();
++	get(2);
++	constant(3);
++	code.push_back(I32_SHL);
++	memory(I32_LOAD, space.arena - sizeof(BlockHeader) + offsetof(BlockHeader, slot));
++	code.insert(code.end(), { LOCAL_TEE, 2 });
++	returnUnless();
++	get(0);
++	get(1);
++	memory(I32_STORE, PC * 4);
++	get(0);
++	get(2);
++	code.insert(code.end(), { RETURN_CALL_INDIRECT, SIG_BLOCK, 0, END });
++	Bytes function;
++	function.Unsigned((u32)code.size());
++	function.Append(code);
++	return function;
++}
++
++}  // namespace
++
++IRWasmJit::IRWasmJit(MIPSState *mipsState) : IRInterpreterJit(mipsState) {
++	// Compiled code has the arena's address in it, so it must never move. Unused pages cost nothing.
++	arena_.reserve(MAX_ARENA_SIZE + 65536);
++	if (const char *value = getenv("PPSSPP_WASMJIT_THRESHOLD"))
++		threshold = atoi(value);
++}
++
++IRWasmJit::~IRWasmJit() {
++	// The slots stay in the table, for the next one to find. There's rarely a next one.
++	INFO_LOG(Log::JIT, "IRWasmJit: %d blocks in %d modules, %d rejected, %.1f ms", g_wasmJitStats.blocks, g_wasmJitStats.modules,
++		g_wasmJitStats.rejected, g_wasmJitStats.ms);
++}
++
++void IRWasmJit::ClearCache() {
++	// Not IRInterpreterJit's, which gives up the memory.
++	IRJit::ClearCache();
++	arena_.clear();
++	waiting_.clear();
++	freeSlots_.insert(freeSlots_.end(), usedSlots_.begin(), usedSlots_.end());
++	usedSlots_.clear();
++}
++
++IRJit::CompileResult IRWasmJit::CompileTargetBlock(int block_num, const std::vector<IRInst> &instructions) {
++	if (arena_.empty()) {
++		arena_.push_back(IRInst{ IROp::Bad });
++		arena_.push_back(IRInst{ IROp::Bad });
++	}
++	if (arena_.size() + instructions.size() + 1 > arena_.capacity()) {
++		return CompileResult::ARENA_FULL;
++	}
++	arena_.push_back(IRInst{});  // The BlockHeader
++	return IRInterpreterJit::CompileTargetBlock(block_num, instructions);
++}
++
++static BlockHeader *HeaderAt(std::vector<IRInst> &arena, u32 offset) {
++	return (BlockHeader *)&arena[offset - 1];
++}
++
++void IRWasmJit::InvalidateTargetBlock(int block_num) {
++	const int offset = blocks_.GetBlock(block_num)->GetEntry();
++	if (offset <= 0)
++		return;
++	BlockHeader *header = HeaderAt(arena_, offset);
++	if (header->slot) {
++		// Jumps to it check the block shadow first, so the slot is free for another block.
++		usedSlots_.erase(std::find(usedSlots_.begin(), usedSlots_.end(), (int)header->slot));
++		freeSlots_.push_back(header->slot);
++		header->slot = 0;
++	}
++	header->runs = NEVER_COMPILE;
++}
++
++int IRWasmJit::AllocateSlot() {
++	if (freeSlots_.empty()) {
++		constexpr int COUNT = 1024;
++		const int first = WasmJitGrowTable(COUNT);
++		if (!first)
++			return 0;
++		for (int i = COUNT - 1; i >= 0; i--)
++			freeSlots_.push_back(first + i);
++	}
++	const int slot = freeSlots_.back();
++	freeSlots_.pop_back();
++	usedSlots_.push_back(slot);
++	return slot;
++}
++
++void IRWasmJit::CompileWaiting() {
++	const double start = emscripten_get_now();
++	slicesWaited_ = 0;
++	const Space space{ (u32)(uintptr_t)mips_->space->base, (u32)(uintptr_t)mips_->space->blockShadow, (u32)(uintptr_t)arena_.data() };
++
++	struct Item {
++		u32 offset;
++		int count;
++	};
++	std::vector<Item> items;
++	std::unordered_map<u32, int> functions;
++	for (u32 offset : waiting_) {
++		const int num = blocks_.FindByEntry(offset);
++		if (!blocks_.IsValidBlock(num) || functions.count(offset))
++			continue;
++		items.push_back({ offset, blocks_.GetBlock(num)->GetNumIRInstructions() });
++		functions[offset] = (int)items.size();  // 0 is the dispatch function.
++	}
++	waiting_.clear();
++
++	auto resolve = [&](u32 pc) {
++		Target target{ 0, -1, 0 };
++		const u32 offset = *mips_->space->GetBlockShadowEntry(pc);
++		if (offset > Memory::BLOCK_SHADOW_HOOK_NO_JIT) {
++			auto found = functions.find(offset);
++			if (found != functions.end())
++				target = { offset, found->second, 0 };
++			else if (u32 slot = HeaderAt(arena_, offset)->slot)
++				target = { offset, -1, slot };
++		}
++		return target;
++	};
++
++	// Functions refer to each other by number, so one that can't be compiled leaves a stub, which runs out into
++	// the dispatcher. Its header has no slot, and nothing jumps to it again.
++	Bytes code;
++	code.Append(DispatchFunction(space));
++	std::vector<int> slots;
++	for (const Item &item : items) {
++		Bytes function;
++		BlockCompiler compiler(space, resolve);
++		BlockHeader *header = HeaderAt(arena_, item.offset);
++		int slot = 0;
++		if (compiler.Compile(&arena_[item.offset], item.count, &function))
++			slot = AllocateSlot();
++		if (slot) {
++			code.Append(function);
++		} else {
++			g_wasmJitStats.rejected++;
++			// Interprets the block. The caller has set the PC.
++			Bytes stub;
++			stub.push_back(0);
++			stub.insert(stub.end(), { LOCAL_GET, 0, I32_CONST });
++			stub.Signed((s32)(uintptr_t)&arena_[item.offset]);
++			stub.push_back(I32_CONST);
++			stub.Signed((s32)(uintptr_t)+[](MIPSState *mips, const IRInst *inst) { return IRInterpret(mips, inst); });
++			stub.insert(stub.end(), { CALL_INDIRECT, SIG_DISPATCH, 0, END });
++			code.Unsigned((u32)stub.size());
++			code.Append(stub);
++		}
++		header->runs = NEVER_COMPILE;
++		slots.push_back(slot);
++	}
++	if (items.empty())
++		return;
++
++	Bytes module, section;
++	module.insert(module.end(), { 0, 'a', 's', 'm', 1, 0, 0, 0 });
++	section.push_back(SIG_COUNT);
++	section.insert(section.end(), std::begin(signatures), std::end(signatures));
++	module.Section(1, section);
++	section.clear();
++	section.insert(section.end(), { 2, 1, 'e', 1, 'm', 2, 3, 0 });  // Shared memory
++	section.Unsigned(65536);
++	section.insert(section.end(), { 1, 'e', 1, 't', 1, 0x70, 0, 0 });
++	module.Section(2, section);
++	section.clear();
++	section.Unsigned((u32)items.size() + 1);
++	section.push_back(SIG_DISPATCH);
++	section.insert(section.end(), items.size(), SIG_BLOCK);
++	module.Section(3, section);
++	section.clear();
++	section.Unsigned((u32)std::count_if(slots.begin(), slots.end(), [](int slot) { return slot != 0; }));
++	for (size_t i = 0; i < slots.size(); i++) {
++		if (slots[i]) {
++			section.push_back(0);
++			section.push_back(I32_CONST);
++			section.Signed(slots[i]);
++			section.push_back(END);
++			section.push_back(1);
++			section.Unsigned((u32)i + 1);
++		}
++	}
++	module.Section(9, section);
++	section.clear();
++	section.Unsigned((u32)items.size() + 1);
++	section.Append(code);
++	module.Section(10, section);
++
++	const bool ok = WasmJitInstall(module.data(), (int)module.size()) != 0;
++	for (size_t i = 0; i < slots.size(); i++) {
++		if (!slots[i])
++			continue;
++		if (ok) {
++			HeaderAt(arena_, items[i].offset)->slot = slots[i];
++			g_wasmJitStats.blocks++;
++		} else {
++			usedSlots_.erase(std::find(usedSlots_.begin(), usedSlots_.end(), slots[i]));
++			freeSlots_.push_back(slots[i]);
++			g_wasmJitStats.rejected++;
++		}
++	}
++	const double spent = emscripten_get_now() - start;
++	g_wasmJitStats.modules++;
++	g_wasmJitStats.bytes += (int)module.size();
++	g_wasmJitStats.ms += spent;
++	g_wasmJitStats.longestMs = std::max(g_wasmJitStats.longestMs, spent);
++}
++
++// See IRInterpreterJit::RunBlocksUntilDowncount.
++void IRWasmJit::RunBlocksUntilDowncount() {
++	MIPSState *mips = mips_;
++	if (!mips->space->IsValid4AlignedAddress(mips->pc)) {
++		Core_ExecException(mips->pc, mips->pc, ExecExceptionType::JUMP);
++		return;
++	}
++	while (mips->downcount >= 0) {
++		const u32 offset = *mips->space->GetBlockShadowEntry(mips->pc);
++		if (offset <= Memory::BLOCK_SHADOW_HOOK_NO_JIT) {
++			Compile(mips->pc);
++			continue;
++		}
++		BlockHeader *header = HeaderAt(arena_, offset);
++		if (!header->slot && header->runs != NEVER_COMPILE && header->runs++ >= threshold) {
++			header->runs = NEVER_COMPILE;
++			waiting_.push_back(offset);
++			if (waiting_.size() >= MAX_BATCH || threshold == 0)
++				CompileWaiting();
++		}
++		if (header->slot) {
++			mips->pc = ((BlockFunc)(uintptr_t)header->slot)(mips);
++		} else {
++			mips->pc = IRInterpret(mips, &arena_[offset]);
++		}
++		if (!mips->space->IsValid4AlignedAddress(mips->pc)) {
++			const JitBlock *block = blocks_.GetBlock(blocks_.FindByEntry(offset));
++			Core_ExecException(mips->pc, block ? block->GetOriginalStart() : mips->pc, ExecExceptionType::JUMP);
++			return;
++		}
++	}
++}
++
++void IRWasmJit::RunLoopUntil(u64 globalticks) {
++	while (true) {
++		CoreTiming::Advance(mips_);
++		if (coreState != 0)
++			break;
++		if (!waiting_.empty() && ++slicesWaited_ >= MAX_SLICES_WAITING)
++			CompileWaiting();
++		RunBlocksUntilDowncount();
++	}
++}
++
++void IRWasmJit::RunDowncount() {
++	RunBlocksUntilDowncount();
++}
++
++}  // namespace MIPSComp
++
++#endif
+diff --git a/Core/MIPS/IR/IRWasmJit.h b/Core/MIPS/IR/IRWasmJit.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f82520dc6f3404a3e095028113b583e4afab8d0b
+--- /dev/null
++++ b/Core/MIPS/IR/IRWasmJit.h
+@@ -0,0 +1,76 @@
++// Copyright (c) 2026- PPSSPP Project.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++#pragma once
++
++#include "ppsspp_config.h"
++
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++
++#include <unordered_map>
++#include <vector>
++
++#include "Core/MIPS/IR/IRJit.h"
++
++namespace MIPSComp {
++
++struct WasmJitStats {
++	int modules;
++	int blocks;       // Compiled to WebAssembly
++	int rejected;     // Left to the interpreter
++	int bytes;
++	double ms;        // Spent compiling
++	double longestMs;
++	// Runs of single instructions that have no translation, by IROp.
++	u32 interpreted[256];
++};
++extern WasmJitStats g_wasmJitStats;
++
++// Runs IR like IRInterpreterJit, and turns the blocks that run often into WebAssembly. A compiled block is
++// a function that takes the MIPSState and returns the next PC. Blocks go on to each other by tail calls, at the
++// same places and under the same conditions as IRInterpret does, so events happen at the same instruction.
++//
++// The word before a block's IR in the arena tells how it runs: see BlockHeader.
++class IRWasmJit : public IRInterpreterJit {
++public:
++	IRWasmJit(MIPSState *mipsState);
++	~IRWasmJit();
++
++	void RunLoopUntil(u64 globalticks) override;
++	void RunDowncount() override;
++	void ClearCache() override;
++
++	// How often a block runs in the interpreter first. 0 compiles everything at once, for tests.
++	static int threshold;
++
++protected:
++	CompileResult CompileTargetBlock(int block_num, const std::vector<IRInst> &instructions) override;
++	void InvalidateTargetBlock(int block_num) override;
++
++private:
++	void RunBlocksUntilDowncount();
++	// Compiles the waiting blocks into one module.
++	void CompileWaiting();
++	int AllocateSlot();
++
++	std::vector<u32> waiting_;  // Arena offsets
++	int slicesWaited_ = 0;
++	// In this thread's function table.
++	std::vector<int> freeSlots_;
++	std::vector<int> usedSlots_;
++};
++
++}  // namespace MIPSComp
++
++#endif
+diff --git a/Core/MIPS/JitCommon/JitCommon.cpp b/Core/MIPS/JitCommon/JitCommon.cpp
+index a26c7e123f16bd96f69d6f7c65aba5c265bc7230..84ebaa432ff6b8795d00eef8c2219c73037c733c 100644
+--- a/Core/MIPS/JitCommon/JitCommon.cpp
++++ b/Core/MIPS/JitCommon/JitCommon.cpp
+@@ -35,6 +35,7 @@
+ #include "Core/Util/DisArm64.h"
+ 
+ #include "Core/MIPS/IR/IRJit.h"
++#include "Core/MIPS/IR/IRWasmJit.h"
+ #include "Core/MIPS/JitCommon/JitCommon.h"
+ #include "Core/MIPS/JitCommon/JitState.h"
+ #include "Core/MIPS/MIPSCodeUtils.h"
+@@ -104,6 +105,8 @@ namespace MIPSComp {
+ 		IRNativeJit *jit = new MIPSComp::RiscVJit(mipsState);
+ #elif PPSSPP_ARCH(LOONGARCH64)
+ 		IRNativeJit *jit = new MIPSComp::LoongArch64Jit(mipsState);
++#elif PPSSPP_PLATFORM(EMSCRIPTEN)
++		return new MIPSComp::IRWasmJit(mipsState);
+ #else
+ 		// No native JIT for this architecture.
+ 		return new MIPSComp::IRInterpreterJit(mipsState);
+diff --git a/unittest/JitHarness.cpp b/unittest/JitHarness.cpp
+index d14119acf197d3e6d5d71713034888153edcb2ed..a0ffcb68f27df01172a688900461866abdf96f01 100644
+--- a/unittest/JitHarness.cpp
++++ b/unittest/JitHarness.cpp
+@@ -57,6 +57,7 @@
+ #elif PPSSPP_ARCH(ARM64)
+ #include "Core/MIPS/ARM64/Arm64VfpuDot.h"
+ #endif
++#include "Core/MIPS/IR/IRWasmJit.h"
+ #include "unittest/UnitTest.h"
+ 
+ // The clock as the terminating syscall sees it, so the cores can be compared on cycles too.
+@@ -1791,6 +1792,10 @@ static void ApplyFuzzHostExtensions() {
+ }
+ 
+ bool TestCPUEquivalence() {
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	// The cases run once, so don't wait for them to get hot.
++	MIPSComp::IRWasmJit::threshold = 0;
++#endif
+ 	SetupJitHarness();
+ 	g_Config.bFastMemory = true;
+ 	// Otherwise the JITs drop the registers a syscall would fill with 0xDEADBEEF, which the
+@@ -1979,6 +1984,18 @@ bool TestCPUEquivalence() {
+ 	}
+ 
+ 	mipsr4k.UpdateCore(CPUCore::INTERPRETER);
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	const MIPSComp::WasmJitStats &stats = MIPSComp::g_wasmJitStats;
++	printf("JIT: %d blocks compiled in %.0f ms, %d rejected\n", stats.blocks, stats.ms, stats.rejected);
++	if (verbose) {
++		for (int op = 0; op < 256; op++) {
++			if (stats.interpreted[op])
++				printf("  %8u  %s, interpreted\n", stats.interpreted[op], GetIRMeta((IROp)op)->name);
++		}
++	}
++	if (!stats.blocks && !skipped[2])
++		success = false;
++#endif
+ 	DestroyJitHarness();
+ 	g_Config.bSkipDeadbeefFilling = oldSkipDeadbeef;
+ 	return success;

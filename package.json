@@ -14,6 +14,7 @@
     "replay": "node lab/replay.mjs",
     "dumps": "node lab/dumps.mjs",
     "bench": "node lab/bench.mjs",
+    "profile": "node lab/profile.mjs",
     "check:units": "node checks/sound.mjs && node checks/disc.mjs && node checks/zip.mjs && node checks/files.mjs"
   },
   "devDependencies": {

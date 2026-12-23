@@ -9,7 +9,7 @@ import { serve } from '../web/serve.js'
 const usage = `node checks/browser.mjs <program file> [options]
   --core url          core worker script (default ./core.js)
   --seconds n         length of the speed and responsiveness window (default 4)
-  --cpu name          ir or interpreter
+  --cpu name          jit, ir or interpreter
   --unthrottled       run emulation as fast as possible
   --animated          fail when the picture does not change
   --screenshot file   save a PNG of the canvas as Chrome shows it
@@ -31,7 +31,7 @@ function parse() {
     options: {
       core: text,
       seconds: { type: 'string', default: '4' },
-      cpu: { type: 'string', default: 'ir' },
+      cpu: { type: 'string', default: 'jit' },
       unthrottled: flag,
       animated: flag,
       headed: flag,
@@ -45,7 +45,7 @@ function parse() {
   const startTimeout = Number(values['start-timeout'])
   if (positionals.length !== 1) throw Error('Expected one program file.')
   if (!(seconds > 0) || !(startTimeout > 0)) throw Error('Times must be positive numbers.')
-  if (!['ir', 'interpreter'].includes(values.cpu)) throw Error('--cpu must be ir or interpreter.')
+  if (!['jit', 'ir', 'interpreter'].includes(values.cpu)) throw Error('--cpu must be jit, ir or interpreter.')
   return { ...values, seconds, startTimeout, file: positionals[0] }
 }
 

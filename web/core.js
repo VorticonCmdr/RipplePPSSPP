@@ -104,7 +104,7 @@ async function start({ canvas, file, name, options = {} }) {
 
   const path = core.stringToNewUTF8('/disc/' + safe)
   const result = core._ripple_start(
-    path, canvas.width, canvas.height, options.cpu === 'interpreter' ? 1 : 0, options.unthrottled ? 1 : 0)
+    path, canvas.width, canvas.height, ['ir', 'interpreter', 'jit'].indexOf(options.cpu), options.unthrottled ? 1 : 0)
   core._free(path)
   if (result) throw Error('Could not start the render thread (error ' + result + ')')
 }

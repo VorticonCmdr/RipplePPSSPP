@@ -3,6 +3,9 @@
  {"name": "polyphonic", "file": "../vendor/ppsspp/pspautotests/demos/polyphonic.elf", "bench": [2, 18]},
  {"name": "celshading", "file": "../vendor/ppsspp/pspautotests/demos/celshading.pbp", "bench": [2, 47], "dumps": [2, 3]},
  {"name": "vertex", "file": "../vendor/ppsspp/pspautotests/demos/vertex.pbp", "bench": [2, 5]},
+ {"name": "mytest", "file": "../vendor/ppsspp/pspautotests/demos/mytest.pbp", "bench": [2, 12]},
+ {"name": "counter", "file": "../vendor/ppsspp/pspautotests/demos/counter.pbp", "bench": [2, 10]},
+ {"name": "3dstudio", "file": "../vendor/ppsspp/pspautotests/demos/3dstudio.prx", "bench": [2, 14]},
  {"name": "reflection", "file": "../vendor/ppsspp/pspautotests/demos/reflection.pbp", "dumps": [2, 3]},
  {"name": "morphskin", "file": "../vendor/ppsspp/pspautotests/demos/morphskin.pbp", "dumps": [2, 3]},
  {"name": "spline", "file": "../vendor/ppsspp/pspautotests/demos/splinesurface.pbp", "dumps": [2, 3]}

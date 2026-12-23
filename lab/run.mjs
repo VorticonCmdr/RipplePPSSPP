@@ -37,28 +37,35 @@ export async function readScenes(lists, names = []) {
 export const defaultLists = () =>
   [resolve(root, 'lab/scenes.json'), resolve(root, 'private/scenes.json')].filter((list) => existsSync(list))
 
-export const launch = () =>
+export const launch = (args = []) =>
   chromium.launch({
     channel: 'chrome',
-    args: ['--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
+    args: [...args, '--autoplay-policy=no-user-gesture-required', ...(process.platform === 'darwin' ? ['--use-angle=metal'] : [])],
   })
 
 // lab: more settings from host/lab.h. finished: how many hashes and marks to wait for. atMark is called
 // when a mark arrives.
-export async function runScene(browser, url, scene, { lab = {}, cpu = 'ir', finished, atMark, timeout = 180000 }) {
+export async function runScene(browser, url, scene, { lab = {}, cpu = 'jit', finished, atMark, timeout = 180000 }) {
   const context = await browser.newContext()
   try {
     const page = await context.newPage()
-    if (atMark) await page.exposeFunction('labMark', atMark)
     await page.addInitScript((options) => (window.rippleOptions = options), {
       cpu, unthrottled: true, lab: { ...scene.lab, ...lab },
     })
     await page.goto(url)
     await page.setInputFiles('#file', scene.file)
+    if (atMark) {
+      const seen = async (count) => {
+        await page.waitForFunction((count) => ripple.labLog.length >= count, count, { timeout, polling: 20 })
+        await atMark()
+      }
+      for (let count = 1; count <= finished; count++) await seen(count)
+    }
     const wait = page.waitForFunction(
       (count) => ripple.labLog.length >= count || ripple.errors.length || ripple.phase === 'exited', finished, { timeout, polling: 100 })
     await wait
-    const { log, errors } = await page.evaluate(() => ({ log: ripple.labLog, errors: ripple.errors }))
+    const { log, errors, jit } = await page.evaluate(() => ({ log: ripple.labLog, errors: ripple.errors, jit: ripple.jitReport }))
+    log.jit = jit
     if (log.length < finished) throw Error(`${scene.name}: ${errors.join('; ') || 'the program ended early'}`)
     return log
   } finally {

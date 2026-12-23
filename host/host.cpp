@@ -45,6 +45,7 @@
 #include "Core/HW/Display.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/Instance.h"
+#include "Core/MIPS/IR/IRWasmJit.h"
 #include "Core/SaveState.h"
 #include "Core/Screenshot.h"
 #include "Core/System.h"
@@ -59,7 +60,7 @@ std::atomic<int32_t> g_input[INPUT_COUNT];
 namespace {
 
 // Shared with the page, which reads them by position in web/player.js.
-enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, STAT_COUNT = 16 };
+enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, STAT_COUNT = 16 };
 enum State { BOOTING, RUNNING, STOPPED, FAILED };
 
 std::atomic<int32_t> g_stats[STAT_COUNT];
@@ -211,6 +212,9 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	g_stats[EMULATED_MS] = (int32_t)(CoreTiming::GetGlobalTimeUs() / 1000);
 	g_stats[VBLANKS] = __DisplayGetNumVblanks();
 	g_stats[SOUND_DROPPED] = g_soundDropped.load();
+	g_stats[JIT_BLOCKS] = MIPSComp::g_wasmJitStats.blocks;
+	g_stats[JIT_MS] = (int32_t)MIPSComp::g_wasmJitStats.ms;
+	g_stats[JIT_LONGEST_US] = (int32_t)(MIPSComp::g_wasmJitStats.longestMs * 1000.0);
 }
 
 void EmuThread() {
@@ -338,10 +342,10 @@ static void Configure() {
 // Before ripple_start. See lab.h.
 EMSCRIPTEN_KEEPALIVE void ripple_lab(const char *name, const char *value) { Lab::Set(name, value); }
 
-// cpu: 0 = IR interpreter, 1 = plain interpreter. Returns 0 or an errno value.
+// cpu: 0 = IR interpreter, 1 = plain interpreter, 2 = JIT. Returns 0 or an errno value.
 EMSCRIPTEN_KEEPALIVE int ripple_start(const char *file, int width, int height, int cpu, int unthrottled) {
 	g_options.file = file;
-	g_options.cpu = cpu ? CPUCore::INTERPRETER : CPUCore::IR_INTERPRETER;
+	g_options.cpu = cpu == 2 ? CPUCore::JIT : cpu == 1 ? CPUCore::INTERPRETER : CPUCore::IR_INTERPRETER;
 	g_options.unthrottled = unthrottled != 0;
 	g_options.width = width;
 	g_options.height = height;

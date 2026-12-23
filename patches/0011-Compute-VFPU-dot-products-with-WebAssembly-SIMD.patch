@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 12:43:01 +0100
+Subject: [PATCH] Compute VFPU dot products with WebAssembly SIMD
+
+Bit-exact with vfpu_dot_reference(), like the versions for other hosts.
+---
+ Core/MIPS/MIPSVFPUUtils.cpp | 93 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+
+diff --git a/Core/MIPS/MIPSVFPUUtils.cpp b/Core/MIPS/MIPSVFPUUtils.cpp
+index e3dbf65967f65bed35053ec391e043646fdec02b..8e6a4a26d20385de182c6f0d060e1ba1a6d0dbe6 100644
+--- a/Core/MIPS/MIPSVFPUUtils.cpp
++++ b/Core/MIPS/MIPSVFPUUtils.cpp
+@@ -18,6 +18,9 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#if defined(__wasm_simd128__)
++#include <wasm_simd128.h>
++#endif
+ 
+ #include "Common/BitScan.h"
+ #include "Common/Math/SIMDHeaders.h"
+@@ -1093,6 +1096,91 @@ static float vfpu_dot_lsx(const float a[4], const float b[4]) {
+ 	return vfpu_dot_finish(__lsx_vpickve2gr_w(v, 0), ehi);
+ }
+ 
++#elif defined(__wasm_simd128__)
++
++// One term of four dot products: the exponent sums, 0x7FF for inf and NaN, and the 24x24-bit products kept to 2
++// extra bits with round-to-odd. Zero and subnormal inputs make both zero. As in vfpu_dot_sse2().
++static inline void vfpu_dot_term_wasm(v128_t x, v128_t y, v128_t *e, v128_t *p) {
++	const v128_t expBits = wasm_i32x4_const_splat(0x7F800000);
++	const v128_t xe = wasm_v128_and(x, expBits), ye = wasm_v128_and(y, expBits);
++	const v128_t zero = wasm_i32x4_const_splat(0);
++	const v128_t flush = wasm_v128_or(wasm_i32x4_eq(xe, zero), wasm_i32x4_eq(ye, zero));
++	const v128_t special = wasm_v128_or(wasm_i32x4_eq(xe, expBits), wasm_i32x4_eq(ye, expBits));
++	*e = wasm_v128_or(wasm_v128_andnot(wasm_u32x4_shr(wasm_i32x4_add(xe, ye), 23), flush), wasm_u32x4_shr(special, 21));
++
++	const v128_t mantMask = wasm_i32x4_const_splat(0x007FFFFF), implicitBit = wasm_i32x4_const_splat(0x00800000);
++	const v128_t mx = wasm_v128_or(wasm_v128_and(x, mantMask), implicitBit);
++	const v128_t my = wasm_v128_or(wasm_v128_and(y, mantMask), implicitBit);
++	const v128_t low = wasm_u64x2_extmul_low_u32x4(mx, my), high = wasm_u64x2_extmul_high_u32x4(mx, my);
++	const v128_t kept = wasm_i32x4_shuffle(wasm_u64x2_shr(low, 21), wasm_u64x2_shr(high, 21), 0, 2, 4, 6);
++	const v128_t dropped = wasm_v128_and(wasm_i32x4_shuffle(low, high, 0, 2, 4, 6), wasm_i32x4_const_splat((1 << 21) - 1));
++	*p = wasm_v128_andnot(wasm_v128_or(kept, wasm_u32x4_min(dropped, wasm_i32x4_const_splat(1))), flush);
++}
++
++// Aligns products to the largest exponent by truncation, and applies the signs. There's no shift by lane, so
++// p >> d is (p * 2^(28 - d)) >> 28, with the power of two made as a float.
++static inline v128_t vfpu_dot_align_wasm(v128_t p, v128_t e, v128_t emax, v128_t signs) {
++	const v128_t d = wasm_u32x4_min(wasm_i32x4_sub(emax, e), wasm_i32x4_const_splat(28));
++	const v128_t scale = wasm_i32x4_trunc_sat_f32x4(wasm_i32x4_shl(wasm_i32x4_sub(wasm_i32x4_const_splat(127 + 28), d), 23));
++	const v128_t low = wasm_u64x2_shr(wasm_u64x2_extmul_low_u32x4(p, scale), 28);
++	const v128_t high = wasm_u64x2_shr(wasm_u64x2_extmul_high_u32x4(p, scale), 28);
++	const v128_t sign = wasm_i32x4_shr(signs, 31);
++	return wasm_i32x4_sub(wasm_v128_xor(wasm_i32x4_shuffle(low, high, 0, 2, 4, 6), sign), sign);
++}
++
++static float vfpu_dot_wasm(const float a[4], const float b[4]) {
++	const v128_t x = wasm_v128_load(a), y = wasm_v128_load(b);
++	v128_t e, p;
++	vfpu_dot_term_wasm(x, y, &e, &p);
++	v128_t emax = wasm_u32x4_max(e, wasm_i32x4_shuffle(e, e, 2, 3, 0, 1));
++	emax = wasm_u32x4_max(emax, wasm_i32x4_shuffle(emax, emax, 1, 0, 3, 2));
++	const uint32_t ehi = (uint32_t)wasm_i32x4_extract_lane(emax, 0);
++	if (ehi >= 0x7FF)
++		return vfpu_dot_special(a, b);
++	v128_t v = vfpu_dot_align_wasm(p, e, emax, wasm_v128_xor(x, y));
++	v = wasm_i32x4_add(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));
++	v = wasm_i32x4_add(v, wasm_i32x4_shuffle(v, v, 1, 0, 3, 2));
++	return vfpu_dot_finish(wasm_i32x4_extract_lane(v, 0), ehi);
++}
++
++// Four dot products at once, a term at a time. Bit-exact with vfpu_dot(). Returns false for inf and NaN.
++static bool vfpu_multi_dot_wasm(float out[4], const float block[16], const float v[4], int terms, bool transposed) {
++	v128_t x[4], y[4], e[4], p[4];
++	for (int i = 0; i < 4; i++)
++		x[i] = wasm_v128_load(block + 4 * i);
++	if (transposed) {
++		const v128_t a = wasm_i32x4_shuffle(x[0], x[1], 0, 4, 1, 5), b = wasm_i32x4_shuffle(x[2], x[3], 0, 4, 1, 5);
++		const v128_t c = wasm_i32x4_shuffle(x[0], x[1], 2, 6, 3, 7), d = wasm_i32x4_shuffle(x[2], x[3], 2, 6, 3, 7);
++		x[0] = wasm_i32x4_shuffle(a, b, 0, 1, 4, 5);
++		x[1] = wasm_i32x4_shuffle(a, b, 2, 3, 6, 7);
++		x[2] = wasm_i32x4_shuffle(c, d, 0, 1, 4, 5);
++		x[3] = wasm_i32x4_shuffle(c, d, 2, 3, 6, 7);
++	}
++	v128_t emax = wasm_i32x4_const_splat(0);
++	for (int i = 0; i < terms; i++) {
++		y[i] = wasm_v128_load32_splat(v + i);
++		vfpu_dot_term_wasm(x[i], y[i], &e[i], &p[i]);
++		emax = wasm_u32x4_max(emax, e[i]);
++	}
++	if (wasm_v128_any_true(wasm_u32x4_ge(emax, wasm_i32x4_const_splat(0x7FF))))
++		return false;
++	v128_t sum = wasm_i32x4_const_splat(0);
++	for (int i = 0; i < terms; i++)
++		sum = wasm_i32x4_add(sum, vfpu_dot_align_wasm(p[i], e[i], emax, wasm_v128_xor(x[i], y[i])));
++
++	// vfpu_dot_finish(). Making the sum a float normalizes and rounds it, to nearest, with ties to even.
++	const v128_t m = wasm_u32x4_shr(wasm_i32x4_abs(sum), 2);
++	const v128_t rounded = wasm_f32x4_convert_i32x4(m);
++	const v128_t exponent = wasm_i32x4_sub(wasm_i32x4_add(wasm_u32x4_shr(rounded, 23), emax), wasm_i32x4_const_splat(277));
++	v128_t bits = wasm_v128_or(wasm_i32x4_shl(exponent, 23), wasm_v128_and(rounded, wasm_i32x4_const_splat(0x007FFFFF)));
++	bits = wasm_v128_bitselect(wasm_i32x4_const_splat(0x7F800000), bits, wasm_i32x4_gt(exponent, wasm_i32x4_const_splat(254)));
++	const v128_t none = wasm_v128_or(wasm_i32x4_lt(exponent, wasm_i32x4_const_splat(1)), wasm_i32x4_eq(m, wasm_i32x4_const_splat(0)));
++	const v128_t sign = wasm_v128_and(sum, wasm_i32x4_const_splat(0x80000000));
++	// out may overlap the inputs, which are all read by now.
++	wasm_v128_store(out, wasm_v128_or(wasm_v128_andnot(bits, none), sign));
++	return true;
++}
++
+ #endif
+ 
+ float vfpu_dot(const float a[4], const float b[4]) {
+@@ -1102,6 +1190,8 @@ float vfpu_dot(const float a[4], const float b[4]) {
+ 	return vfpu_dot_sse2(a, b);
+ #elif PPSSPP_ARCH(LOONGARCH64_LSX)
+ 	return vfpu_dot_lsx(a, b);
++#elif defined(__wasm_simd128__)
++	return vfpu_dot_wasm(a, b);
+ #else
+ 	return vfpu_dot_scalar(a, b);
+ #endif
+@@ -1217,6 +1307,9 @@ void vfpu_multi_dot(float out[4], const float block[16], const float v[4], int t
+ 	}
+ 	if (done)
+ 		return;
++#elif defined(__wasm_simd128__)
++	if (vfpu_multi_dot_wasm(out, block, v, terms, transposed))
++		return;
+ #endif
+ 	float result[4];
+ 	for (int k = 0; k < 4; k++) {
