@@ -123,6 +123,9 @@ async function start({ canvas, file, name, options = {} }) {
   FS.mkdir('/disc')
   FS.mount(WORKERFS, { blobs: [{ name: safe, data: file }] }, '/disc')
 
+  canvas.width = 480 * options.scale
+  canvas.height = 272 * options.scale
+
   // Emscripten expects page elements here. An OffscreenCanvas has no id, so register it by hand.
   const shared = core._malloc(12)
   new Int32Array(core.HEAPU8.buffer, shared, 3).set([canvas.width, canvas.height, 0])
@@ -178,5 +181,6 @@ function listSlots(prefix) {
 
 addEventListener('message', ({ data }) => {
   if (data?.type === 'start') start(data).catch(fail)
+  if (data?.type === 'scale') core._ripple_scale(data.scale)
   if (data?.type === 'state') core._ripple_state(data.load ? 1 : 0, data.slot)
 })

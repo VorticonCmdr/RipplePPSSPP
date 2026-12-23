@@ -10,6 +10,7 @@
     "check:controls": "node checks/controls.mjs",
     "check:saves": "node checks/saves.mjs",
     "check:fonts": "node checks/fonts.mjs",
+    "check:resolution": "node checks/resolution.mjs",
     "check:site": "node checks/site.mjs",
     "check:lab": "node checks/lab.mjs",
     "replay": "node lab/replay.mjs",

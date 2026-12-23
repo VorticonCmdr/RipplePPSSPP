@@ -160,4 +160,5 @@ Confirmed on 2026-12-23.
 - **P7 is done.** See the [results](docs/p7-results.md). FFmpeg is always included, because it is small.
 - **P9 has begun:** the mouse works in *Lemmings*. See [how](docs/p9-pointing.md). Rewind and a compatibility list are open.
 - **Download and memory were halved.** See the [results](docs/size-and-memory.md).
+- **The picture is drawn at 2×** by default, with 1× to 4× to choose from. See the [results](docs/resolution.md).
 - **P8 (phones) is optional.**

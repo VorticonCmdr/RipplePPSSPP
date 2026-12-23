@@ -1,5 +1,5 @@
 // Play a scripted game in Chrome at normal speed and measure how smoothly it runs.
-//   node checks/play.mjs --press list|@file [--seconds 100] [--json file] program
+//   node checks/play.mjs --press list|@file [--seconds 100] [--scale 2] [--json file] program
 // The presses are those of headless --press. checks/pictures.mjs tells whether the result is right.
 import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
@@ -14,6 +14,7 @@ const { values, positionals } = parseArgs({
   options: {
     press: { type: 'string', default: '' },
     seconds: { type: 'string', default: '100' },
+    scale: { type: 'string', default: '2' }, // Picture resolution, 1 to 4
     json: { type: 'string' },
   },
 })
@@ -32,7 +33,7 @@ try {
   const page = await browser.newPage()
   // The clock picks the game's random numbers, so every run is the same game.
   await page.addInitScript((options) => (window.rippleOptions = options), {
-    lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
+    scale: Number(values.scale), lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
   })
   await page.goto(site.url)
   const session = await browser.newBrowserCDPSession()

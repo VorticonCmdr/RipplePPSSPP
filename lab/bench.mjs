@@ -1,5 +1,6 @@
 // Compare the speed of two builds in Chrome, without a speed limit.
 //   node lab/bench.mjs --a dir [--b dir] [--pairs 6] [--cpu-a jit|ir] [--cpu-b jit|ir] [--slowdown-b microseconds]
+//                      [--scale-a 1] [--scale-b 4]
 //                      [--list file.json] [--json file] [scene ...]
 // Without --a, both sides are build/web: with --slowdown-b that shows what the benchmark can notice, and
 // without it, whether it raises false alarms.
@@ -22,6 +23,8 @@ const { values, positionals } = parseArgs({
     b: { type: 'string', default: current },
     'cpu-a': { type: 'string', default: 'jit' },
     'cpu-b': { type: 'string', default: 'jit' },
+    'scale-a': { type: 'string', default: '1' }, // Picture resolution, 1 to 4
+    'scale-b': { type: 'string', default: '1' },
     'slowdown-b': { type: 'string', default: '0' },
     pairs: { type: 'string', default: '6' },
     list: { type: 'string', multiple: true },
@@ -33,8 +36,8 @@ if (!Number.isInteger(pairs) || pairs < 6) throw Error('A 95% interval needs at 
 const scenes = (await readScenes(values.list ?? defaultLists(), positionals)).filter(({ bench }) => bench)
 if (!scenes.length) throw Error('None of these scenes has a part to benchmark')
 const sides = {
-  a: { cpu: values['cpu-a'], slowdown: 0 },
-  b: { cpu: values['cpu-b'], slowdown: Number(values['slowdown-b']) },
+  a: { cpu: values['cpu-a'], scale: Number(values['scale-a']), slowdown: 0 },
+  b: { cpu: values['cpu-b'], scale: Number(values['scale-b']), slowdown: Number(values['slowdown-b']) },
 }
 
 const { server, url } = await serve({ builds: { a: resolve(values.a), b: resolve(values.b) } })
@@ -45,9 +48,9 @@ try {
     const [from, to] = scene.bench
     // Real milliseconds per emulated second.
     const measure = async (name) => {
-      const { cpu, slowdown } = sides[name]
+      const { cpu, scale, slowdown } = sides[name]
       const marks = await runScene(browser, `${url}${name}/`, scene, {
-        cpu, lab: { marks: `${from},${to}`, ...(slowdown && { slowdown }) }, finished: 2,
+        cpu, scale, lab: { marks: `${from},${to}`, ...(slowdown && { slowdown }) }, finished: 2,
       })
       return (marks[1].ms - marks[0].ms) / (to - from)
     }

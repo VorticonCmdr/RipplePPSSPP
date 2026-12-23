@@ -82,6 +82,7 @@ function readStats() {
     jitMs: at(12),
     jitLongestUs: at(13),
     pointing: at(14) !== 0,
+    scale: at(15),
     state: states[at(5)] ?? 'unknown',
   }
 }
@@ -246,6 +247,8 @@ async function open(file) {
     start(file, {
       cpu: ['ir', 'interpreter'].includes(query.get('cpu')) ? query.get('cpu') : 'jit',
       unthrottled: query.has('unthrottled'),
+      // Exact runs keep the PSP's own resolution, because a game can read back what it has drawn.
+      scale: recorder || window.rippleOptions?.lab ? 1 : Number($('scale').value),
       ...window.rippleOptions,
       ...(recorder && { lab: { ...recorder.lab, ...window.rippleOptions?.lab } }), // Set by checks before a file is opened.
     })
@@ -325,6 +328,25 @@ const receiveSaves = createSaves({
   // Once a program is open, the emulator works on its own copy of the files.
   canImport: () => phase === 'idle',
 })
+
+// How much finer than the PSP the picture is drawn. This browser remembers it.
+const scaleKey = 'ripple-scale'
+$('scale').hidden = Boolean(recorder)
+try {
+  if (/^[1-4]$/.test(localStorage.getItem(scaleKey))) $('scale').value = localStorage.getItem(scaleKey)
+} catch {
+  // Site data is blocked. The setting still works until the page closes.
+}
+$('scale').onchange = () => {
+  const scale = Number($('scale').value)
+  if (phase === 'starting' || phase === 'started') worker.postMessage({ type: 'scale', scale })
+  if (phase === 'started' && Atomics.load(input, 3)) notice('The new resolution shows once the game continues')
+  try {
+    localStorage.setItem(scaleKey, scale)
+  } catch {}
+  $('screen').focus({ preventScroll: true })
+}
+
 $('savesDialog').addEventListener('toggle', updatePause)
 $('savesDialog').addEventListener('close', () => $('screen').focus({ preventScroll: true }))
 

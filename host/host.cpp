@@ -62,7 +62,7 @@ std::atomic<int32_t> g_input[INPUT_COUNT] = { 0, 0, 0, 0, -16, -16 };
 namespace {
 
 // Shared with the page, which reads them by position in web/player.js.
-enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, POINTING, STAT_COUNT = 16 };
+enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, POINTING, SCALE, STAT_COUNT = 16 };
 enum State { BOOTING, RUNNING, STOPPED, FAILED };
 
 std::atomic<int32_t> g_stats[STAT_COUNT];
@@ -72,9 +72,13 @@ struct Options {
 	std::string file;
 	CPUCore cpu;
 	bool unthrottled;
-	int width;
-	int height;
 } g_options;
+
+// The PSP's 480x272 pixels, times 1 to 4 in each direction, both for drawing 3D and for the canvas. The page
+// asks for it, then the emu thread changes PPSSPP's side and the render thread the canvas.
+constexpr int MAX_SCALE = 4;
+std::atomic<int32_t> g_wantedScale{ 1 };
+std::atomic<int32_t> g_canvasScale{ 1 };
 
 // Reaches the page through the module worker, from any thread.
 void Announce(const char *type) {
@@ -139,10 +143,16 @@ public:
 			*error = "PPSSPP did not accept the WebGL 2 context as OpenGL ES 3";
 			return false;
 		}
-		renderManager_->Resize(g_options.width, g_options.height);
+		renderManager_->Resize(480 * g_canvasScale, 272 * g_canvasScale);
 		// The browser shows the canvas when the render thread returns to its event loop.
 		renderManager_->SetSwapFunction([] { g_stats[FRAMES]++; });
 		return true;
+	}
+
+	// Render thread, between two frames.
+	void ResizeCanvas(int scale) {
+		emscripten_set_canvas_element_size("#canvas", 480 * scale, 272 * scale);
+		renderManager_->Resize(480 * scale, 272 * scale);
 	}
 
 protected:
@@ -167,12 +177,26 @@ CoreParameter Parameters() {
 	p.loadGameConfigs = false;
 	p.updateRecent = false;
 	p.fastForward = g_options.unthrottled;
-	p.renderScaleFactor = 1;
-	p.renderWidth = 480;
-	p.renderHeight = 272;
-	p.pixelWidth = g_options.width;
-	p.pixelHeight = g_options.height;
+	p.renderScaleFactor = g_stats[SCALE];
+	p.renderWidth = p.pixelWidth = 480 * g_stats[SCALE];
+	p.renderHeight = p.pixelHeight = 272 * g_stats[SCALE];
 	return p;
+}
+
+// PPSSPP draws into new framebuffers after this, so the game has to be running to fill them.
+void ApplyScale(const DisplayLayoutConfig &layout) {
+	const int scale = g_wantedScale;
+	if (scale == g_stats[SCALE]) {
+		return;
+	}
+	g_stats[SCALE] = scale;
+	g_Config.iInternalResolution = scale;
+	PSP_CoreParameter().pixelWidth = 480 * scale;
+	PSP_CoreParameter().pixelHeight = 272 * scale;
+	g_display.Recalculate(480 * scale, 272 * scale, 1.0f, 1.0f, 1.0f);
+	gpu->NotifyDisplayResized();
+	gpu->NotifyRenderResized(layout);
+	g_canvasScale = scale;
 }
 
 // What NativeFrame and EmuScreen do for one displayed frame, without the UI. A paused frame only shows
@@ -182,6 +206,9 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape);
 	const double start = emscripten_get_now();
 	const u64 startUs = CoreTiming::GetGlobalTimeUs();
+	if (!paused) {
+		ApplyScale(layout);
+	}
 
 	g_frameTiming.ComputePresentMode(draw, PSP_CoreParameter().fastForward);
 	draw->BeginFrame(DebugFlags::NONE);
@@ -289,9 +316,14 @@ void Fail(const std::string &message) {
 extern "C" {
 
 EMSCRIPTEN_KEEPALIVE int ripple_render() {
+	static int canvasScale = g_canvasScale;
 	const double start = emscripten_get_now();
 	bool more;
 	do {
+		if (canvasScale != g_canvasScale) {
+			canvasScale = g_canvasScale;
+			g_context->ResizeCanvas(canvasScale);
+		}
 		more = g_context->ThreadFrame();
 		// Unthrottled, there are more frames than anyone can see. Show some of them.
 	} while (more && g_options.unthrottled && emscripten_get_now() - start < 12.0);
@@ -303,6 +335,9 @@ EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_stats() { return g_stats; }
 EMSCRIPTEN_KEEPALIVE std::atomic<int32_t> *ripple_input() { return g_input; }
 
 EMSCRIPTEN_KEEPALIVE void ripple_state(int load, int slot) { g_stateRequest = (load ? 2 : 1) | slot << 2; }
+
+// 1 to 4. Takes effect with the next frame.
+EMSCRIPTEN_KEEPALIVE void ripple_scale(int scale) { g_wantedScale = std::clamp(scale, 1, MAX_SCALE); }
 
 EMSCRIPTEN_KEEPALIVE SoundRing *ripple_sound() { return &g_soundRing; }
 
@@ -329,7 +364,7 @@ static void Configure() {
 	g_Config.bEnableSound = true;
 	g_Config.iGPUBackend = (int)GPUBackend::OPENGL;
 	g_Config.bSoftwareRendering = false;
-	g_Config.iInternalResolution = 1;
+	g_Config.iInternalResolution = g_stats[SCALE];
 	g_Config.sReportHost.clear();
 	g_Config.bAutoSaveSymbolMap = false;
 	g_Config.bAutoUpgradeFirmware = false;
@@ -348,13 +383,14 @@ static void Configure() {
 // Before ripple_start. See lab.h.
 EMSCRIPTEN_KEEPALIVE void ripple_lab(const char *name, const char *value) { Lab::Set(name, value); }
 
+// The canvas has 480x272 pixels, times 1 to 4 in each direction.
 // cpu: 0 = IR interpreter, 1 = plain interpreter, 2 = JIT. Returns 0 or an errno value.
 EMSCRIPTEN_KEEPALIVE int ripple_start(const char *file, int width, int height, int cpu, int unthrottled) {
 	g_options.file = file;
 	g_options.cpu = cpu == 2 ? CPUCore::JIT : cpu == 1 ? CPUCore::INTERPRETER : CPUCore::IR_INTERPRETER;
 	g_options.unthrottled = unthrottled != 0;
-	g_options.width = width;
-	g_options.height = height;
+	ripple_scale(width / 480);
+	g_stats[SCALE] = g_canvasScale = g_wantedScale.load();
 	TimeInit();
 	PPSSPP_ID = 1;
 	g_logManager.Init(&g_Config.bEnableLogging, true);

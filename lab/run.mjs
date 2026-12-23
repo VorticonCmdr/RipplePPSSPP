@@ -45,12 +45,12 @@ export const launch = (args = []) =>
 
 // lab: more settings from host/lab.h. finished: how many hashes and marks to wait for. atMark is called
 // when a mark arrives.
-export async function runScene(browser, url, scene, { lab = {}, cpu = 'jit', finished, atMark, timeout = 180000 }) {
+export async function runScene(browser, url, scene, { lab = {}, cpu = 'jit', scale = 1, finished, atMark, timeout = 180000 }) {
   const context = await browser.newContext()
   try {
     const page = await context.newPage()
     await page.addInitScript((options) => (window.rippleOptions = options), {
-      cpu, unthrottled: true, lab: { ...scene.lab, ...lab },
+      cpu, scale, unthrottled: true, lab: { ...scene.lab, ...lab },
     })
     await page.goto(url)
     await page.setInputFiles('#file', scene.file)
