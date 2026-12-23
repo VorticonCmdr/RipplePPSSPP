@@ -24,8 +24,8 @@ body {
 header,
 main,
 footer {
-  /* Leave room for the header, control bar and key list below the picture. */
-  width: min(1100px, 94vw, max(480px, calc((100vh - 250px) * 480 / 272)));
+  /* Leave room for the header, control bar and controller around the picture. */
+  width: min(1100px, 94vw, max(480px, calc((100vh - 305px) * 480 / 272)));
   margin: auto;
 }
 header {
@@ -147,6 +147,19 @@ button:disabled {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+#rewind {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  translate: -50%;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: #0a101dd0;
+  font-weight: 600;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .bar {
   min-height: 56px;
   display: flex;
@@ -156,6 +169,8 @@ button:disabled {
 }
 #stats {
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 #status {
@@ -181,31 +196,74 @@ button:disabled {
 #status.bad::before {
   background: #ff7d8d;
 }
-.keys {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  margin: 18px 4px;
-  color: var(--muted);
-  font-size: 13px;
+/* The controller below the picture, with the keyboard's keys on it. */
+#pad {
+  display: block;
+  width: 100%;
+  margin: 14px 0 16px;
+  user-select: none;
+  touch-action: none;
 }
-.keys div {
-  display: flex;
-  align-items: center;
-  gap: 7px;
+#pad text {
+  font: 600 13px system-ui;
+  fill: #d5d9e4;
+  text-anchor: middle;
 }
-dd {
-  margin: 0;
-  display: flex;
-  gap: 3px;
+#pad .body {
+  fill: var(--panel);
+  stroke: var(--border);
 }
-kbd {
-  font: var(--mono);
-  padding: 2px 6px;
-  color: #ecebf8;
-  background: #1c2738;
-  border: 1px solid var(--border);
-  border-radius: 5px;
+#pad :is(.shoulder, .key, .well) {
+  fill: #1f2b3e;
+  stroke: #3a4860;
+}
+#pad .nub {
+  fill: #3a4860;
+  transform-box: fill-box;
+}
+#pad :is([data-button], [data-action], .stick) {
+  cursor: pointer;
+  pointer-events: bounding-box; /* Also between a button and its key */
+}
+#pad .cap rect {
+  fill: #0d1522;
+  stroke: #56657d;
+}
+#pad .cap text {
+  font: 600 12px ui-monospace, Menlo, monospace;
+  fill: #ecebf8;
+}
+#pad .extra > text {
+  font-weight: 400;
+  text-anchor: start;
+  fill: var(--muted);
+}
+#pad .sign {
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+#pad .triangle { stroke: #6fd6a8; }
+#pad .square { stroke: #e79ad0; }
+#pad .circle { stroke: #f0828a; }
+#pad .cross { stroke: #8fb2f2; }
+#pad .active :is(.shoulder, .key, .cap rect),
+#pad .nub.active {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+#pad .active:not(.extra) text,
+#pad .active .cap text {
+  fill: #07272c;
+}
+#pad .active .sign * {
+  stroke: #07272c;
+}
+/* The on-screen controls take its place. */
+body:has(.touching) #pad {
+  display: none;
 }
 .hint,
 footer {

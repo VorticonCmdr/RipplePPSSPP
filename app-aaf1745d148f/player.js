@@ -83,12 +83,15 @@ function readStats() {
     jitLongestUs: at(13),
     pointing: at(14) !== 0,
     scale: at(15),
+    rewinding: at(16) !== 0,
+    longestSnapshotUs: at(17),
+    longestRewindUs: at(18),
     state: states[at(5)] ?? 'unknown',
   }
 }
 
 function coreUrl() {
-  const url = new URL(query.get('core') || './app-b9fe9935ef94/core.js', location.href)
+  const url = new URL(query.get('core') || './app-aaf1745d148f/core.js', location.href)
   if (url.origin !== location.origin) throw Error('The core must come from the same origin.')
   return url
 }
@@ -133,7 +136,7 @@ function receive({ data }) {
       showLoading()
       break
     case 'shared':
-      stats = new Int32Array(data.buffer, data.stats, 16)
+      stats = new Int32Array(data.buffer, data.stats, 24)
       input = new Int32Array(data.buffer, data.input, 4)
       if (data.sound !== undefined) {
         shared = { buffer: data.buffer, stats: data.stats, input: data.input, sound: data.sound }
@@ -185,6 +188,11 @@ function receive({ data }) {
       break
     case 'stencil':
       stencil = data
+      break
+    case 'rewind':
+      $('rewind').hidden = data.seconds === null
+      if (data.seconds !== null)
+        $('rewind').textContent = `◀◀ ${data.seconds.toFixed(0)} s${data.end ? ' · as far as it goes' : ''}`
       break
     case 'exit':
       if (phase === 'error') break
@@ -247,6 +255,7 @@ async function open(file) {
     start(file, {
       cpu: ['ir', 'interpreter'].includes(query.get('cpu')) ? query.get('cpu') : 'jit',
       unthrottled: query.has('unthrottled'),
+      rewind: !recorder && !window.rippleOptions?.lab,
       // Exact runs keep the PSP's own resolution, because a game can read back what it has drawn.
       scale: recorder || window.rippleOptions?.lab ? 1 : Number($('scale').value),
       ...window.rippleOptions,
@@ -311,8 +320,13 @@ for (const type of ['pointermove', 'pointerdown'])
 const controls = createControls({
   player: $('player'),
   touchRoot: $('touch'),
+  pad: $('pad'),
   playing: () => phase === 'started',
   toggleFullscreen,
+  rewind(held) {
+    if (held && recorder) return notice('A recording cannot go back in time')
+    worker.postMessage({ type: 'rewind', held })
+  },
   notice,
 })
 
@@ -394,7 +408,8 @@ setInterval(() => {
   const now = readStats()
   if (!now || phase === 'idle') return
   const time = performance.now()
-  if (last) {
+  if (now.rewinding || last?.rewinding) $('stats').textContent = `${(now.emulatedMs / 1000).toFixed(0)} s`
+  else if (last && now.emulatedMs >= last.emulatedMs) {
     const wall = time - last.time
     const fps = ((now.frames - last.frames) * 1000) / wall
     const speed = ((now.emulatedMs - last.emulatedMs) * 100) / wall

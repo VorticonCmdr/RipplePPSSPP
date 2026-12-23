@@ -3,7 +3,7 @@ import { claim, MemoryStick, openRoot } from './memstick.js'
 
 // The module worker. It loads the emulator, hands the canvas to the render thread and then only serves
 // file reads and thread starts, so nothing here depends on the page's own thread.
-const module = new URL('../core-2a380efa2a36/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
+const module = new URL('../core-3ab355ca54f4/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
 const send = (message) => postMessage(message)
 const fail = (error) => send({ type: 'error', message: String(error?.message ?? error) })
 
@@ -123,6 +123,7 @@ async function start({ canvas, file, name, options = {} }) {
   FS.mkdir('/disc')
   FS.mount(WORKERFS, { blobs: [{ name: safe, data: file }] }, '/disc')
 
+  if (options.rewind) core._ripple_allow_rewind?.()
   canvas.width = 480 * options.scale
   canvas.height = 272 * options.scale
 
@@ -181,6 +182,7 @@ function listSlots(prefix) {
 
 addEventListener('message', ({ data }) => {
   if (data?.type === 'start') start(data).catch(fail)
+  if (data?.type === 'rewind') core._ripple_rewind?.(data.held ? 1 : 0)
   if (data?.type === 'scale') core._ripple_scale(data.scale)
   if (data?.type === 'state') core._ripple_state(data.load ? 1 : 0, data.slot)
 })

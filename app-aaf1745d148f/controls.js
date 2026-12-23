@@ -1,6 +1,6 @@
 // All input for the game. Keyboard, gamepads and touch are merged into the shared memory the emulator
 // reads: [0] buttons as in the PSP's sceCtrl, [1] and [2] the analog stick, up positive, [3] pause.
-import { touchPad } from './touch.js'
+import { showState, touchPad } from './touch.js'
 
 const axis = 32767
 
@@ -58,20 +58,26 @@ function readPad({ buttons, axes }) {
   return shaped({ mask, x: axes[0] ?? 0, y: -(axes[1] ?? 0) })
 }
 
-// `player` is the element that shows the on-screen controls in `touchRoot`. `playing` tells whether a
-// program runs, `toggleFullscreen` is called for the F key and `notice` shows a short message.
-export function createControls({ player, touchRoot, playing, toggleFullscreen, notice }) {
+// `player` is the element that shows the on-screen controls in `touchRoot`, and `pad` the drawn controller that names
+// the keys. `playing` tells whether a
+// program runs, `toggleFullscreen` is called for the F key, `rewind` when the R key goes down or up, and `notice`
+// shows a short message.
+export function createControls({ player, touchRoot, pad, playing, toggleFullscreen, rewind, notice }) {
   let input = null
   let keyboard = neutral
   let pads = neutral
   let touch = neutral
+  let mouse = neutral // On the drawn controller
   let polling = 0
   let refused = false
   const held = new Set()
 
   function send() {
+    const state = merge([keyboard, pads, touch, mouse])
+    showState(touchRoot, state)
+    showState(pad, state)
     if (!input) return
-    const { mask, x, y } = merge([keyboard, pads, touch])
+    const { mask, x, y } = state
     Atomics.store(input, 0, mask)
     Atomics.store(input, 1, Math.round(x * axis))
     Atomics.store(input, 2, Math.round(y * axis))
@@ -81,6 +87,22 @@ export function createControls({ player, touchRoot, playing, toggleFullscreen, n
     touch = merge(touches.map(shaped))
     send()
   })
+  const drawnPad = touchPad(pad, playing, (touches) => {
+    mouse = merge(touches.map(shaped))
+    send()
+  })
+  pad.addEventListener('pointerdown', (event) => {
+    if (event.button || !playing() || !event.target.closest('[data-action=rewind]')) return
+    event.target.setPointerCapture(event.pointerId)
+    holdRewind(true)
+  })
+  for (const type of ['pointerup', 'pointercancel']) pad.addEventListener(type, () => holdRewind(false))
+  pad.addEventListener('click', (event) => event.target.closest('[data-action=fullscreen]') && toggleFullscreen())
+  // The keys' names on this keyboard: Q is A on a French one.
+  navigator.keyboard?.getLayoutMap().then((names) => {
+    for (const key of pad.querySelectorAll('[data-code]'))
+      if (names.has(key.dataset.code)) key.querySelector('text').textContent = names.get(key.dataset.code).toUpperCase()
+  }, () => {})
   function showTouch(show) {
     if (touchRoot.hidden === !show) return
     touchRoot.hidden = !show
@@ -97,8 +119,16 @@ export function createControls({ player, touchRoot, playing, toggleFullscreen, n
     }
     send()
   }
+  let rewinding = false
+  function holdRewind(now) {
+    if (rewinding === now) return
+    rewinding = now
+    pad.querySelector('[data-action=rewind]').classList.toggle('active', now)
+    rewind(now)
+  }
   function releaseKeys() {
     held.clear()
+    holdRewind(false)
     readKeys()
   }
 
@@ -111,6 +141,10 @@ export function createControls({ player, touchRoot, playing, toggleFullscreen, n
       if (!event.repeat) toggleFullscreen()
       return
     }
+    if (event.code === 'KeyR' && playing()) {
+      event.preventDefault()
+      return holdRewind(true)
+    }
     if (!playing() || !(event.code in keys || event.code in stickKeys)) return
     if (event.code === 'Enter' && event.target instanceof HTMLButtonElement) return
     event.preventDefault()
@@ -119,6 +153,7 @@ export function createControls({ player, touchRoot, playing, toggleFullscreen, n
     readKeys()
   })
   addEventListener('keyup', (event) => {
+    if (event.code === 'KeyR') holdRewind(false)
     if (held.delete(event.code)) readKeys()
   })
 
@@ -149,6 +184,7 @@ export function createControls({ player, touchRoot, playing, toggleFullscreen, n
 
   function release() {
     screenPad.release()
+    drawnPad.release()
     releaseKeys()
   }
   addEventListener('blur', release)
