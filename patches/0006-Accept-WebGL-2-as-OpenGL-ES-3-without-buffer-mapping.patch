@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 10:20:19 +0100
+Subject: [PATCH] Accept WebGL 2 as OpenGL ES 3 without buffer mapping
+
+WebGL has no glMapBufferRange. The render manager uses glBufferSubData for unknown GPU vendors, which is what Chrome reports.
+---
+ Common/GPU/OpenGL/gl3stub.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Common/GPU/OpenGL/gl3stub.c b/Common/GPU/OpenGL/gl3stub.c
+index 63139ccfc9b192a777288d2de39fd0d87651fb76..f21667595c8de068c1ec992ea95dd5f9eb7103fc 100644
+--- a/Common/GPU/OpenGL/gl3stub.c
++++ b/Common/GPU/OpenGL/gl3stub.c
+@@ -163,8 +163,11 @@ GLboolean gl3stubInit() {
+         !glEndQuery ||
+         !glGetQueryiv ||
+         !glGetQueryObjectuiv ||
++#ifndef __EMSCRIPTEN__
++        // WebGL has no buffer mapping. The render manager falls back to glBufferSubData.
+         !glUnmapBuffer ||
+         !glGetBufferPointerv ||
++#endif
+         !glDrawBuffers ||
+         !glUniformMatrix2x3fv ||
+         !glUniformMatrix3x2fv ||
+@@ -175,8 +178,10 @@ GLboolean gl3stubInit() {
+         !glBlitFramebuffer ||
+         !glRenderbufferStorageMultisample ||
+         !glFramebufferTextureLayer ||
++#ifndef __EMSCRIPTEN__
+         !glMapBufferRange ||
+         !glFlushMappedBufferRange ||
++#endif
+         !glBindVertexArray ||
+         !glDeleteVertexArrays ||
+         !glGenVertexArrays ||

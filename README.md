@@ -4,8 +4,8 @@ A browser PSP player for desktop Chrome, built on
 [PPSSPP](https://github.com/hrydgard/ppsspp). It is unofficial and not affiliated
 with the PPSSPP project. See the [work plan](PLAN.md).
 
-**Status: P0.** The PPSSPP core runs as WebAssembly under Node. There is no
-browser player yet. See the [P0 results](docs/p0-results.md).
+**Status: P1.** PSP programs run in Chrome at full speed, without sound or saves.
+See the [P1 results](docs/p1-results.md) and [P0 results](docs/p0-results.md).
 
 ## Build and test
 
@@ -18,6 +18,14 @@ python3 build.py setup      # pinned submodules and toolchain
 python3 build.py native     # unpatched reference
 python3 build.py wasm       # patched core
 python3 checks/autotests.py # compare both on PSP test programs
+
+python3 build.py web        # browser core
+npm install
+npm run serve               # open the printed address in Chrome
+npm run check:browser -- vendor/ppsspp/pspautotests/demos/cube.pbp --animated
+
+python3 build.py nativegl   # OpenGL reference, macOS only
+npm run check:pictures      # compare Chrome with it pixel by pixel
 ```
 
 `vendor/ppsspp` stays untouched. Changes live in `patches/`, one per commit in

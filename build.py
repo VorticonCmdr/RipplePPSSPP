@@ -4,6 +4,8 @@
   build.py source    recreate build/src from vendor/ppsspp plus patches/
   build.py native    build the unpatched native reference (headless and unit tests)
   build.py wasm      build the patched headless core for Node
+  build.py web       build the browser core into build/web
+  build.py nativegl  build the native reference with OpenGL, for checks/pictures.mjs (macOS)
   build.py export    write the commits in build/src back to patches/
 
 build/src is a scratch Git repository with one commit per patch. Edit and commit
@@ -112,19 +114,40 @@ def native(args):
     sh('ninja', '-C', out, f'-j{args.jobs}', 'PPSSPPHeadless', 'PPSSPPUnitTest', env=env)
 
 
-def wasm(args):
+def nativegl(args):
+    env = environment()
+    out = ROOT / 'build/native-gl'
+    if not (out / 'build.ninja').exists():
+        # Without HEADLESS_CROSS, headless gets a window system and with it OpenGL.
+        options = [option for option in OPTIONS if 'HEADLESS_CROSS' not in option and 'UNITTEST' not in option]
+        sh('cmake', '-S', VENDOR, '-B', out, *options, env=env)
+    sh('ninja', '-C', out, f'-j{args.jobs}', 'PPSSPPHeadless', env=env)
+
+
+def emscripten(args, target):
     env = environment()
     out = ROOT / 'build/wasm'
     if not SOURCE.exists():
         source(args)
-    if not (out / 'build.ninja').exists():
-        sh('emcmake', 'cmake', '-S', SOURCE, '-B', out, *OPTIONS, '-DUSE_NO_MMAP=ON', env=env)
-    sh('ninja', '-C', out, f'-j{args.jobs}', 'PPSSPPHeadless', env=env)
+    host = f'-DRIPPLE_HOST={ROOT / "host"}'
+    if not (out / 'build.ninja').exists() or 'RIPPLE_HOST' not in (out / 'CMakeCache.txt').read_text():
+        sh('emcmake', 'cmake', '-S', SOURCE, '-B', out, *OPTIONS, '-DUSE_NO_MMAP=ON', host, env=env)
+    # The Node program is a classic script, unlike the ES modules our own package.json announces.
+    (out / 'package.json').write_text('{"type": "commonjs"}\n')
+    sh('ninja', '-C', out, f'-j{args.jobs}', target, env=env)
+
+
+def wasm(args):
+    emscripten(args, 'PPSSPPHeadless')
+
+
+def web(args):
+    emscripten(args, 'rippleppsspp')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('step', choices=('setup', 'source', 'native', 'wasm', 'export'))
+    parser.add_argument('step', choices=('setup', 'source', 'native', 'nativegl', 'wasm', 'web', 'export'))
     parser.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 4) - 2))
     parser.add_argument('--force', action='store_true', help='source: discard changes in build/src')
     args = parser.parse_args()

@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 10:20:19 +0100
+Subject: [PATCH] Don't blit within one framebuffer on WebGL
+
+WebGL rejects it even for separate rectangles. The existing copy through a temporary framebuffer handles it.
+---
+ GPU/Common/FramebufferManagerCommon.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 155e8dee02770a1e700a5e57ad3460d92a3c4b8f..c301e23080b1d9a58be32de28813e51d35f45e7b 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -4214,6 +4214,13 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
+ 		useBlit = true;
+ 	}
+ 
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	if (src == dst) {
++		// WebGL rejects a blit within one framebuffer, even where the rectangles don't overlap.
++		useBlit = false;
++	}
++#endif
++
+ 	float srcXFactor = src->renderScaleFactor;
+ 	float srcYFactor = src->renderScaleFactor;
+ 	const int srcBpp = BufferFormatBytesPerPixel(src->Format(channel));

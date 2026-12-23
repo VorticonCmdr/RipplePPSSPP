@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 10:20:19 +0100
+Subject: [PATCH] Keep index 65535 unused on WebGL
+
+WebGL 2 always treats it as primitive restart, so a vertex there would vanish.
+---
+ GPU/Common/DrawEngineCommon.h | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 9e9de62d80532779ac660eb39446fe7beb51f478..0024f755343f2c83178567cd472a85033a5992c8 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -36,7 +36,12 @@ struct DepthDraw;
+ class DepthRasterWorker;
+ 
+ enum {
++#if PPSSPP_PLATFORM(EMSCRIPTEN)
++	// In WebGL, index 65535 always means primitive restart. A multiple of 12 splits evenly for every primitive.
++	VERTEX_BUFFER_MAX = 65532,
++#else
+ 	VERTEX_BUFFER_MAX = 65536,
++#endif
+ 	DECODED_VERTEX_BUFFER_SIZE = VERTEX_BUFFER_MAX * 2 * 36,  // 36 == sizeof(SimpleVertex)
+ 	DECODED_INDEX_BUFFER_SIZE = VERTEX_BUFFER_MAX * 6 * 6 * 2,   // * 6 for spline tessellation, then * 6 again for converting into points/lines, and * 2 for 2 bytes per index
+ 	// TestBoundingBox handles up to 1025 vertices: corners (SimpleVertex), then positions, then decoded vertices.

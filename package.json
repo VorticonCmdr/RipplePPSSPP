@@ -1,0 +1,13 @@
+{
+  "name": "rippleppsspp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "node web/serve.js",
+    "check:browser": "node checks/browser.mjs",
+    "check:pictures": "node checks/pictures.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

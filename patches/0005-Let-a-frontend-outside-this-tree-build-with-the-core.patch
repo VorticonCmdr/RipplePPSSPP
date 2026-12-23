@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 10:13:48 +0100
+Subject: [PATCH] Let a frontend outside this tree build with the core
+
+Set RIPPLE_HOST to a folder with a CMakeLists.txt, such as the browser host.
+---
+ CMakeLists.txt | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 02c7fe5c5ce6c49d9e1f8718c33b40a96944824b..89d1d74d10c264fb31368b395887a1b17e504d34 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1434,6 +1434,11 @@ if(EMSCRIPTEN)
+ 	endif()
+ endif()
+ 
++# A frontend that lives outside this tree, such as a browser host.
++if(RIPPLE_HOST)
++	add_subdirectory(${RIPPLE_HOST} ripple_host)
++endif()
++
+ if(UNITTEST)
+ 	add_executable(PPSSPPUnitTest
+ 		unittest/UnitTest.cpp
