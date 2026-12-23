@@ -123,6 +123,7 @@ async function start({ canvas, file, name, options = {} }) {
   FS.mkdir('/disc')
   FS.mount(WORKERFS, { blobs: [{ name: safe, data: file }] }, '/disc')
 
+  if (options.rewind) core._ripple_allow_rewind?.()
   canvas.width = 480 * options.scale
   canvas.height = 272 * options.scale
 
@@ -181,6 +182,7 @@ function listSlots(prefix) {
 
 addEventListener('message', ({ data }) => {
   if (data?.type === 'start') start(data).catch(fail)
+  if (data?.type === 'rewind') core._ripple_rewind?.(data.held ? 1 : 0)
   if (data?.type === 'scale') core._ripple_scale(data.scale)
   if (data?.type === 'state') core._ripple_state(data.load ? 1 : 0, data.slot)
 })

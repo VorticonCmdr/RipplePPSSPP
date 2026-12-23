@@ -33,7 +33,7 @@ try {
   const page = await browser.newPage()
   // The clock picks the game's random numbers, so every run is the same game.
   await page.addInitScript((options) => (window.rippleOptions = options), {
-    scale: Number(values.scale), lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
+    rewind: true, scale: Number(values.scale), lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
   })
   await page.goto(site.url)
   const session = await browser.newBrowserCDPSession()

@@ -24,25 +24,25 @@ function read(control, event) {
   return { mask: 0, x, y }
 }
 
+// Lights up what is held on a drawn controller, whether by a finger, a key or a gamepad.
+export function showState(root, { mask, x, y }) {
+  for (const button of root.querySelectorAll('[data-button]'))
+    button.classList.toggle('active', Boolean(mask & button.dataset.button))
+  for (const key of root.querySelectorAll('[data-axis]')) {
+    const [kx, ky] = key.dataset.axis.split(',')
+    key.classList.toggle('active', x * kx + y * ky > 0.35)
+  }
+  const reach = Math.max(1, Math.hypot(x, y))
+  const nub = root.querySelector('.nub')
+  nub.style.translate = x || y ? `${(x / reach) * 60}% ${(-y / reach) * 60}%` : ''
+  nub.classList.toggle('active', Boolean(x || y))
+}
+
 // Calls `changed` with all current touches after every change.
 export function touchPad(root, playing, changed) {
   const touches = new Map()
 
-  function update() {
-    changed([...touches.values()])
-    let mask = 0
-    let stick = null
-    for (const touch of touches.values()) {
-      mask |= touch.mask
-      if (touch.x || touch.y) stick = touch
-    }
-    for (const button of root.querySelectorAll('[data-button]'))
-      button.classList.toggle('active', Boolean(mask & button.dataset.button))
-    const reach = stick ? Math.max(1, Math.hypot(stick.x, stick.y)) : 1
-    const nub = root.querySelector('.nub')
-    nub.style.translate = stick ? `${(stick.x / reach) * 60}% ${(-stick.y / reach) * 60}%` : ''
-    nub.classList.toggle('active', Boolean(stick))
-  }
+  const update = () => changed([...touches.values()])
 
   root.addEventListener('pointerdown', (event) => {
     const control = event.target.closest('.dpad, .stick') ?? event.target.closest('[data-button]')

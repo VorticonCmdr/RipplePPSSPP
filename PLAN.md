@@ -155,10 +155,13 @@ Confirmed on 2026-12-23.
 - **P3 is done.** See the [results](docs/p3-results.md). The player is online at
   https://www.decompile.tools/RipplePPSSPP/.
 - **P4 is done.** See the [results](docs/p4-results.md).
-- **P5 is done.** See the [results](docs/p5-results.md). No demanding commercial game has been measured yet.
+- **P5 is done.** See the [results](docs/p5-results.md). The God of War demo
+  runs at full speed, but its game code takes three times as long as with
+  PPSSPP's native JIT.
 - **P6 is done.** See the [results](docs/p6-results.md).
 - **P7 is done.** See the [results](docs/p7-results.md). FFmpeg is always included, because it is small.
-- **P9 has begun:** the mouse works in *Lemmings*. See [how](docs/p9-pointing.md). Rewind and a compatibility list are open.
+- **P9 has begun:** the mouse works in *Lemmings*. See [how](docs/p9-pointing.md). Rewind works in every game, and a
+  drawn controller shows the keys: see [rewind and more](docs/p9-rewind.md). A compatibility list is open.
 - **Download and memory were halved.** See the [results](docs/size-and-memory.md).
 - **The picture is drawn at 2×** by default, with 1× to 4× to choose from. See the [results](docs/resolution.md).
 - **P8 (phones) is optional.**

@@ -62,7 +62,7 @@ std::atomic<int32_t> g_input[INPUT_COUNT] = { 0, 0, 0, 0, -16, -16 };
 namespace {
 
 // Shared with the page, which reads them by position in web/player.js.
-enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, POINTING, SCALE, STAT_COUNT = 16 };
+enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, POINTING, SCALE, REWINDING, SNAPSHOT_US, REWIND_US, STAT_COUNT = 24 };
 enum State { BOOTING, RUNNING, STOPPED, FAILED };
 
 std::atomic<int32_t> g_stats[STAT_COUNT];
@@ -72,6 +72,7 @@ struct Options {
 	std::string file;
 	CPUCore cpu;
 	bool unthrottled;
+	bool rewind;
 } g_options;
 
 // The PSP's 480x272 pixels, times 1 to 4 in each direction, both for drawing 3D and for the canvas. The page
@@ -79,6 +80,9 @@ struct Options {
 constexpr int MAX_SCALE = 4;
 std::atomic<int32_t> g_wantedScale{ 1 };
 std::atomic<int32_t> g_canvasScale{ 1 };
+
+// The browser gets to show a frame only if it isn't before this one, counted as in EMU_LOOPS.
+std::atomic<int32_t> g_showFrom;
 
 // Reaches the page through the module worker, from any thread.
 void Announce(const char *type) {
@@ -108,7 +112,12 @@ bool ProcessSaveStates(bool running) {
 			SaveState::SaveSlot(prefix, slot, done);
 		}
 	}
+	const double start = emscripten_get_now();
 	SaveState::Process(running);
+	const int32_t spent = (int32_t)((emscripten_get_now() - start) * 1000.0);
+	if (running && !request && spent > g_stats[SNAPSHOT_US]) {
+		g_stats[SNAPSHOT_US] = spent;
+	}
 	if (coreState == CORE_REENTER_DISPATCH) {
 		// Loading a state clears the CPU's code caches, which asks for this. Core_RunLoopUntil does the same.
 		coreState = CORE_RUNNING_CPU;
@@ -250,6 +259,75 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	g_stats[JIT_LONGEST_US] = (int32_t)(MIPSComp::g_wasmJitStats.longestMs * 1000.0);
 }
 
+// While the player holds the rewind key, go back one snapshot after the other. PPSSPP takes one every
+// second. Loading one leaves nothing on the screen, so the game runs on from there until it shows its second new
+// picture, which it has drawn completely after the jump. Until then the last one stays on the screen.
+std::atomic<bool> g_rewindHeld;
+std::atomic<bool> g_rewindAsked;  // Even a tap shorter than a frame goes back once.
+constexpr int MAX_REWIND_FRAMES = 12;
+constexpr double REWIND_STEP_MS = 160.0;
+constexpr u64 MIN_REWIND_US = 500000;  // A first step shorter than this would hardly be noticed.
+
+void RunHiddenFrames(Draw::DrawContext *draw) {
+	const int flips = gpuStats.totals.numFlips;
+	for (int i = 0; i < MAX_REWIND_FRAMES && gpuStats.totals.numFlips < flips + 2 && coreState == CORE_RUNNING_CPU; i++) {
+		RunFrame(draw);
+	}
+	g_showFrom = g_stats[EMU_LOOPS] + 1;
+	if (coreState == CORE_RUNNING_CPU) {
+		RunFrame(draw);
+	}
+}
+
+void Rewind(Draw::DrawContext *draw) {
+	const u64 from = CoreTiming::GetGlobalTimeUs();
+	u64 last = from;
+	bool end = false;
+	auto announce = [&] {
+		MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'rewind', seconds: $0, end: !!$1 }); },
+			from > last ? (double)(from - last) / 1000000.0 : 0.0, end);
+	};
+	g_stats[REWINDING] = 1;
+	g_rewindAsked = false;
+	bool more = true;
+	while (more && !g_input[PAUSE] && coreState == CORE_RUNNING_CPU) {
+		const double start = emscripten_get_now();
+		if (!end && SaveState::CanRewind()) {
+			g_showFrom = INT32_MAX;
+			bool loaded = false;
+			SaveState::Rewind([&loaded](SaveState::Status status, std::string_view, std::string_view) {
+				loaded = status != SaveState::Status::FAILURE;
+			});
+			while (SaveState::IsBusy() && coreState != CORE_POWERDOWN) {
+				ProcessSaveStates(false);
+				sleep_ms(1, "rewind");
+			}
+			const u64 now = CoreTiming::GetGlobalTimeUs();
+			// The oldest one again.
+			end = !loaded || (last != from && now >= last);
+			last = std::min(last, now);
+			const int32_t spent = (int32_t)((emscripten_get_now() - start) * 1000.0);
+			if (spent > g_stats[REWIND_US]) {
+				g_stats[REWIND_US] = spent;
+			}
+			if (!end && from - now < MIN_REWIND_US) {
+				continue;
+			}
+			RunHiddenFrames(draw);
+		} else {
+			end = true;
+		}
+		announce();
+		do {
+			sleep_ms(5, "rewind");
+		} while (g_rewindHeld && emscripten_get_now() - start < REWIND_STEP_MS);
+		more = g_rewindHeld;
+	}
+	g_showFrom = 0;
+	g_stats[REWINDING] = 0;
+	MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'rewind', seconds: null }); });
+}
+
 void EmuThread() {
 	SetCurrentThreadName("EmuThread");
 	Core_SetGraphicsContext(g_context);
@@ -278,6 +356,10 @@ void EmuThread() {
 					RunFrame(draw, true);  // Takes the save state's picture.
 				}
 				sleep_ms(10, "pause");
+				continue;
+			}
+			if ((g_rewindHeld || g_rewindAsked) && g_options.rewind) {
+				Rewind(draw);
 				continue;
 			}
 			ProcessSaveStates(true);
@@ -317,6 +399,7 @@ extern "C" {
 
 EMSCRIPTEN_KEEPALIVE int ripple_render() {
 	static int canvasScale = g_canvasScale;
+	static int rendered = 0;
 	const double start = emscripten_get_now();
 	bool more;
 	do {
@@ -325,8 +408,9 @@ EMSCRIPTEN_KEEPALIVE int ripple_render() {
 			g_context->ResizeCanvas(canvasScale);
 		}
 		more = g_context->ThreadFrame();
+		rendered++;
 		// Unthrottled, there are more frames than anyone can see. Show some of them.
-	} while (more && g_options.unthrottled && emscripten_get_now() - start < 12.0);
+	} while (more && (rendered < g_showFrom || (g_options.unthrottled && emscripten_get_now() - start < 12.0)));
 	g_stats[RENDER_US] += (int32_t)((emscripten_get_now() - start) * 1000.0);
 	return more;
 }
@@ -338,6 +422,15 @@ EMSCRIPTEN_KEEPALIVE void ripple_state(int load, int slot) { g_stateRequest = (l
 
 // 1 to 4. Takes effect with the next frame.
 EMSCRIPTEN_KEEPALIVE void ripple_scale(int scale) { g_wantedScale = std::clamp(scale, 1, MAX_SCALE); }
+
+// Before ripple_start: keep snapshots to go back to. Then: whether the rewind key is held.
+EMSCRIPTEN_KEEPALIVE void ripple_allow_rewind() { g_options.rewind = true; }
+EMSCRIPTEN_KEEPALIVE void ripple_rewind(int held) {
+	g_rewindHeld = held != 0;
+	if (held) {
+		g_rewindAsked = true;
+	}
+}
 
 EMSCRIPTEN_KEEPALIVE SoundRing *ripple_sound() { return &g_soundRing; }
 
@@ -369,6 +462,7 @@ static void Configure() {
 	g_Config.bAutoSaveSymbolMap = false;
 	g_Config.bAutoUpgradeFirmware = false;
 	g_Config.bEnableWlan = false;
+	g_Config.iRewindSnapshotInterval = g_options.rewind ? 1 : 0;  // Seconds
 	g_Config.bEnableStateUndo = false;  // Would write every state twice. The page asks before replacing one.
 	g_Config.iLanguage = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
 	g_Config.sMACAddress = "02:00:00:00:00:01";  // Locally administered, belongs to nobody.

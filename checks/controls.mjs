@@ -228,7 +228,7 @@ async function touches() {
 
   const buttons = [select, start, l, r, triangle, circle, cross, square]
   for (const mask of buttons) {
-    const selector = `[data-button='0x${mask.toString(16)}']`
+    const selector = `#touch [data-button='0x${mask.toString(16)}']`
     await touch('touchStart', await at(page, selector))
     await expectInput(page, mask, 0, 0, selector)
     await touch('touchEnd')
@@ -236,7 +236,7 @@ async function touches() {
   }
 
   // One finger slides around the cross, through the diagonals and past the edge.
-  const pad = await centre(page, '.dpad')
+  const pad = await centre(page, '#touch .dpad')
   const on = (x, y, id) => [pad.cx + (x * pad.width) / 2, pad.cy + (y * pad.height) / 2, id]
   await touch('touchStart', on(0, -0.7))
   await expectInput(page, up, 0, 0, 'd-pad up')
@@ -251,8 +251,8 @@ async function touches() {
   await expectInput(page, 0, 0, 0, 'd-pad released')
 
   // Two and three fingers at once, lifted one after the other.
-  const stick = await centre(page, '.stick')
-  const crossAt = await at(page, `[data-button='0x4000']`, 1)
+  const stick = await centre(page, '#touch .stick')
+  const crossAt = await at(page, `#touch [data-button='0x4000']`, 1)
   await touch('touchStart', on(0.7, 0, 0))
   await touch('touchStart', on(0.7, 0, 0), crossAt)
   await expectInput(page, right | cross, 0, 0, 'two touches')
@@ -333,7 +333,7 @@ async function smallTouch() {
     screen.height = await page.evaluate(() => innerHeight)
     await inside(selector)
   }
-  await touch('touchStart', await at(page, `[data-button='0x2000']`))
+  await touch('touchStart', await at(page, `#touch [data-button='0x2000']`))
   await expectInput(page, circle, 0, 0, 'touch in full screen')
   await shot(page, 'fullscreen-touch')
   await touch('touchEnd')
@@ -493,8 +493,50 @@ async function mouse() {
   await context.close()
 }
 
+// The controller drawn below the picture: its keys, its lights and clicks on it.
+async function drawnPad() {
+  const { page, touch, context } = await open()
+  const lit = () => page.locator('#pad .active:not(.nub)').evaluateAll((all) => all.map((one) => Object.values(one.dataset)[0]))
+  // The key named on each button has to be the one that works.
+  const keys = await page.locator('#pad [data-code]').evaluateAll((all) =>
+    all.map((cap) => [cap.dataset.code, cap.textContent, Object.values(cap.parentElement.dataset)[0]]))
+  assert.equal(keys.length, 12)
+  for (const [code, name, control] of [...keys, ['Enter', 'Enter', '0x8'], ['ShiftRight', 'R Shift', '0x1'],
+    ['ArrowUp', '', '0x10'], ['ArrowRight', '', '0x20'], ['ArrowDown', '', '0x40'], ['ArrowLeft', '', '0x80']]) {
+    if (code === 'KeyF') continue // Would open full screen.
+    if (code.startsWith('Key')) assert.equal(name, code.slice(3))
+    await page.keyboard.down(code)
+    assert.deepEqual(await lit(), [control], `${code} lights its button`)
+    await page.keyboard.up(code)
+    assert.deepEqual(await lit(), [], `${code} goes out`)
+  }
+  for (const mask of [cross, circle, square, triangle, l, r, start, select, up, right, down, left]) {
+    const { cx, cy } = await centre(page, `#pad [data-button="0x${mask.toString(16)}"]`)
+    await page.mouse.move(cx, mask & (l | r) ? cy - 8 : cy) // The body covers the lower half of L and R.
+    await page.mouse.down()
+    await expectInput(page, mask, 0, 0, `click on 0x${mask.toString(16)}`)
+    await page.mouse.up()
+    await expectInput(page, 0, 0, 0, 'let go')
+  }
+  const stick = await centre(page, '#pad .stick')
+  await page.mouse.move(stick.cx, stick.cy)
+  await page.mouse.down()
+  await page.mouse.move(stick.cx + 200, stick.cy)
+  await expectInput(page, 0, full, 0, 'the stick follows the mouse', 200)
+  await page.mouse.up()
+  await expectInput(page, 0, 0, 0, 'the stick returns')
+
+  const { bottom, height } = await page.evaluate(() => ({ bottom: document.querySelector('#pad').getBoundingClientRect().bottom, height: innerHeight }))
+  assert(bottom <= height, `the controller fits below the picture: ${bottom} of ${height}`)
+  await touch('touchStart', await at(page, '#screen', 1))
+  await touch('touchEnd')
+  await settle(page)
+  assert.equal(await page.locator('#pad').isVisible(), false, 'the on-screen controls take its place')
+  await context.close()
+}
+
 let failed = 0
-for (const check of [keyboard, gamepad, touches, smallTouch, fullscreen, pausing, mouse]) {
+for (const check of [keyboard, drawnPad, gamepad, touches, smallTouch, fullscreen, pausing, mouse]) {
   const begun = performance.now()
   try {
     await check()

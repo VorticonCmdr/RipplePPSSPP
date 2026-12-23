@@ -13,7 +13,7 @@ class PspSound extends AudioWorkletProcessor {
     this.port.onmessage = ({ data }) => {
       this.cursors = new Int32Array(data.buffer, data.sound, 2)
       this.samples = new Int16Array(data.buffer, data.sound + 8, capacity * 2)
-      this.stats = new Int32Array(data.buffer, data.stats, 16)
+      this.stats = new Int32Array(data.buffer, data.stats, 24)
       this.input = new Int32Array(data.buffer, data.input, 4)
       this.playing = false
       this.position = 0 // Fraction of a frame between the read cursor and the next one.
@@ -23,6 +23,12 @@ class PspSound extends AudioWorkletProcessor {
 
   process(_, [[left, right]]) {
     if (!this.cursors) return true
+    if (Atomics.load(this.stats, 16)) {
+      // Rewinding. The scraps of sound in between are not worth hearing.
+      Atomics.store(this.cursors, 1, Atomics.load(this.cursors, 0))
+      this.playing = false
+      return this.fade(left, right, 0)
+    }
     let read = Atomics.load(this.cursors, 1)
     let queued = (Atomics.load(this.cursors, 0) - read) >>> 0
     if (!this.playing) {
@@ -75,7 +81,7 @@ class PspSound extends AudioWorkletProcessor {
     if (i < left.length) {
       // Ran dry. Refill to the target first, or every block would crackle.
       this.playing = false
-      if (!Atomics.load(this.input, 3)) Atomics.add(this.stats, 7, 1)
+      if (!Atomics.load(this.input, 3) && !Atomics.load(this.stats, 16)) Atomics.add(this.stats, 7, 1)
       this.fade(left, right, i)
     }
     return true

@@ -13,14 +13,14 @@ globalThis.registerProcessor = (_, processor) => (Processor = processor)
 async function play({ clock = 1, burst = 735, rate = 44100, seconds = 30, stallAt = null, stallMs = 0, pauseAt = null }) {
   globalThis.sampleRate = rate
   await import(`../web/audio.js?rate=${rate}`)
-  const buffer = new SharedArrayBuffer(8 + capacity * 4 + 64 + 16)
+  const buffer = new SharedArrayBuffer(8 + capacity * 4 + 96 + 16)
   const cursors = new Int32Array(buffer, 0, 2)
   const samples = new Int16Array(buffer, 8, capacity * 2)
-  const stats = new Int32Array(buffer, 8 + capacity * 4, 16)
-  const input = new Int32Array(buffer, 8 + capacity * 4 + 64, 4)
+  const stats = new Int32Array(buffer, 8 + capacity * 4, 24)
+  const input = new Int32Array(buffer, 8 + capacity * 4 + 96, 4)
   cursors.fill(-3000) // The cursors must survive wrapping around.
   const sound = new Processor()
-  sound.port.onmessage({ data: { buffer, sound: 0, stats: 8 + capacity * 4, input: 8 + capacity * 4 + 64 } })
+  sound.port.onmessage({ data: { buffer, sound: 0, stats: 8 + capacity * 4, input: 8 + capacity * 4 + 96 } })
 
   let made = 0
   let dropped = 0
