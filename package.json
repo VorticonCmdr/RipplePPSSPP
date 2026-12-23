@@ -10,6 +10,10 @@
     "check:controls": "node checks/controls.mjs",
     "check:saves": "node checks/saves.mjs",
     "check:site": "node checks/site.mjs",
+    "check:lab": "node checks/lab.mjs",
+    "replay": "node lab/replay.mjs",
+    "dumps": "node lab/dumps.mjs",
+    "bench": "node lab/bench.mjs",
     "check:units": "node checks/sound.mjs && node checks/disc.mjs && node checks/zip.mjs && node checks/files.mjs"
   },
   "devDependencies": {

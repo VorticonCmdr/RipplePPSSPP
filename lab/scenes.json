@@ -1,0 +1,9 @@
+[
+ {"name": "cube", "file": "../vendor/ppsspp/pspautotests/demos/cube.pbp", "dumps": [2, 3]},
+ {"name": "polyphonic", "file": "../vendor/ppsspp/pspautotests/demos/polyphonic.elf", "bench": [2, 18]},
+ {"name": "celshading", "file": "../vendor/ppsspp/pspautotests/demos/celshading.pbp", "bench": [2, 47], "dumps": [2, 3]},
+ {"name": "vertex", "file": "../vendor/ppsspp/pspautotests/demos/vertex.pbp", "bench": [2, 5]},
+ {"name": "reflection", "file": "../vendor/ppsspp/pspautotests/demos/reflection.pbp", "dumps": [2, 3]},
+ {"name": "morphskin", "file": "../vendor/ppsspp/pspautotests/demos/morphskin.pbp", "dumps": [2, 3]},
+ {"name": "spline", "file": "../vendor/ppsspp/pspautotests/demos/splinesurface.pbp", "dumps": [2, 3]}
+]

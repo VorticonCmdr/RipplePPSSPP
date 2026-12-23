@@ -30,8 +30,12 @@ async function inside(root, parts) {
   return file.startsWith(base + sep) ? file : null
 }
 
-async function locate(path, games, fixtures) {
+async function locate(path, games, fixtures, builds) {
   const [first, ...rest] = path.slice(1).split('/').map(decodeURIComponent)
+  if (Object.hasOwn(builds, first)) {
+    if (rest[0] === 'build') return inside(builds[first], rest.slice(1))
+    return locate('/' + rest.join('/'), games, fixtures, {})
+  }
   if (first === 'games') {
     const name = rest.join('/')
     return Object.hasOwn(games, name) ? games[name] : null
@@ -44,7 +48,8 @@ async function locate(path, games, fixtures) {
 
 // The isolation headers are what makes SharedArrayBuffer available to the page.
 // `games` maps URL names to absolute paths. Nothing is listed or served by default.
-export async function serve({ port = 0, games = {}, fixtures = false } = {}) {
+// `builds` maps folder names to other builds of the emulator: /name/ is the player with that build.
+export async function serve({ port = 0, games = {}, fixtures = false, builds = {} } = {}) {
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
@@ -53,10 +58,10 @@ export async function serve({ port = 0, games = {}, fixtures = false } = {}) {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405).end()
     try {
-      const file = await locate(req.url.split('?')[0], games, fixtures)
+      const file = await locate(req.url.split('?')[0], games, fixtures, builds)
       const info = file && (await stat(file))
       if (info?.isFile()) {
-        if (req.url.startsWith('/build/')) {
+        if (/^\/([^/]+\/)?build\//.test(req.url)) {
           // Chrome keeps compiled WebAssembly only for responses it may store.
           const tag = `"${info.size}-${info.mtimeMs}"`
           res.setHeader('Cache-Control', 'no-cache')

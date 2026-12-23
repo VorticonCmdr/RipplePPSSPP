@@ -73,13 +73,9 @@ async function start({ canvas, file, name, options = {} }) {
     sound: core._ripple_sound(),
   })
 
-  await claim()
   FS.mkdir(memstick)
-  stick = new MemoryStick(core, memstick, await openRoot(), (state, error) => {
-    send({ type: 'storage', state, error })
-    if (state === 'saved') slots()
-  })
-  await stick.load()
+  // A repeatable run starts with an empty Memory Stick and leaves the player's alone.
+  if (!options.lab) await openStick()
 
   // WORKERFS shows the file to the emulator without copying it. The reading itself is ours.
   const disc = openDisc(file)
@@ -98,12 +94,12 @@ async function start({ canvas, file, name, options = {} }) {
   new Int32Array(core.HEAPU8.buffer, shared, 3).set([canvas.width, canvas.height, 0])
   GL.offscreenCanvases.canvas = { offscreenCanvas: canvas, canvasSharedPtr: shared, id: 'canvas' }
 
-  if (options.captures) {
-    const captures = core.stringToNewUTF8(options.captures.join())
-    const presses = core.stringToNewUTF8(options.presses ?? '')
-    core._ripple_script(captures, presses, options.clock ?? 0)
-    core._free(captures)
-    core._free(presses)
+  // Settings for exact, repeatable runs. host/lab.h lists them.
+  for (const entry of Object.entries(options.lab ?? {})) {
+    const [name, value] = entry.map((text) => core.stringToNewUTF8(String(text)))
+    core._ripple_lab(name, value)
+    core._free(name)
+    core._free(value)
   }
 
   const path = core.stringToNewUTF8('/disc/' + safe)
@@ -111,6 +107,15 @@ async function start({ canvas, file, name, options = {} }) {
     path, canvas.width, canvas.height, options.cpu === 'interpreter' ? 1 : 0, options.unthrottled ? 1 : 0)
   core._free(path)
   if (result) throw Error('Could not start the render thread (error ' + result + ')')
+}
+
+async function openStick() {
+  await claim()
+  stick = new MemoryStick(core, memstick, await openRoot(), (state, error) => {
+    send({ type: 'storage', state, error })
+    if (state === 'saved') slots()
+  })
+  await stick.load()
 }
 
 // Messages from the emulator go to the page. Some need an answer from the files first.

@@ -2,10 +2,11 @@
 //   node checks/play.mjs --press list|@file [--seconds 100] [--json file] program
 // The presses are those of headless --press. checks/pictures.mjs tells whether the result is right.
 import { execFileSync } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import { loadavg } from 'node:os'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
+import { clock, eventsFromPresses, readPresses } from '../lab/input.mjs'
 import { serve } from '../web/serve.js'
 
 const { values, positionals } = parseArgs({
@@ -17,7 +18,7 @@ const { values, positionals } = parseArgs({
   },
 })
 if (positionals.length !== 1) throw Error('Give one program to play.')
-const presses = values.press.startsWith('@') ? (await readFile(values.press.slice(1), 'utf8')).trim() : values.press
+const presses = await readPresses(values.press)
 const seconds = Number(values.seconds)
 
 const site = await serve()
@@ -29,8 +30,10 @@ const samples = []
 let startMs, errors, renderer = 0
 try {
   const page = await browser.newPage()
-  // The clock picks the game's random numbers, so every run is the same game. The capture time is never reached.
-  await page.addInitScript((options) => (window.rippleOptions = options), { captures: [1e6], presses, clock: 1798018985 })
+  // The clock picks the game's random numbers, so every run is the same game.
+  await page.addInitScript((options) => (window.rippleOptions = options), {
+    lab: { clock, ...(presses && { events: eventsFromPresses(presses) }) },
+  })
   await page.goto(site.url)
   const session = await browser.newBrowserCDPSession()
   const begin = Date.now()

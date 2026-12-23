@@ -1,15 +1,16 @@
 // Compare pictures and sound in Chrome with native PPSSPP at the same emulated moments.
-//   node checks/pictures.mjs [--at 2.5,10] [--press list|@file] [--save dir] [program ...]
+// A graphics dump (.ppdmp) is a recorded frame: lab/dumps.mjs makes them.
+//   node checks/pictures.mjs [--at 2.5,10] [--press list|@file] [--realtime] [--save dir] [program ...]
 // Needs build/web and build/native-gl. Native OpenGL is the reference. --press takes the format of
 // headless --press: SECONDS:BUTTONS:DURATION,... Both PSPs are switched on at the same date, because
-// games use it for random numbers. Chrome runs at normal speed: without the limit, PPSSPP emulates several
-// frames between two chances to take a picture.
+// games use it for random numbers.
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { cpus, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { chromium } from 'playwright-core'
+import { clock, eventsFromPresses, readPresses } from '../lab/input.mjs'
 import { serve } from '../web/serve.js'
 
 const root = resolve(import.meta.dirname, '..')
@@ -20,7 +21,6 @@ const defaults = `cube.pbp cubevfpu.prx envmap.pbp lights.pbp blend.pbp morphski
   sprite.pbp celshading.pbp polyphonic.elf`.split(/\s+/).map((name) => join(demos, name))
 const tolerance = 8 // A channel may differ by this much before a pixel counts as different.
 const maxShare = 0.005
-const clock = 1798018985 // Unix time, 2026-12-23
 const maxSoundStep = 1 // Out of 32768. Decoded music is rounded differently on other processors.
 
 const { values, positionals } = parseArgs({
@@ -28,13 +28,14 @@ const { values, positionals } = parseArgs({
   options: {
     at: { type: 'string', default: '2.5' },
     press: { type: 'string', default: '' },
+    realtime: { type: 'boolean', default: false }, // Keep the speed limit, as for a player
     save: { type: 'string' },
   },
 })
 const files = positionals.length ? positionals.map((name) => resolve(name)) : defaults
 const times = values.at.split(',').map(Number)
 if (times.some((time, i) => !(time > (times[i - 1] ?? 0)))) throw Error('--at needs rising times in emulated seconds.')
-const presses = values.press.startsWith('@') ? (await readFile(values.press.slice(1), 'utf8')).trim() : values.press
+const presses = await readPresses(values.press)
 const end = times.at(-1)
 // Emulation may start slowly, and the machine may be busy.
 const limit = (end * 2 + 40) * 1000
@@ -44,6 +45,8 @@ const temporary = await mkdtemp(join(tmpdir(), 'ripple-pictures-'))
 const clockLibrary = join(temporary, 'clock.dylib')
 await run('cc', ['-dynamiclib', '-O1', '-o', clockLibrary, join(root, 'checks/fixtures/clock.c')])
 if (values.save) await mkdir(values.save, { recursive: true })
+
+const isDump = (file) => file.endsWith('.ppdmp')
 
 async function native(file) {
   const folder = await mkdtemp(join(temporary, 'native-'))
@@ -55,16 +58,19 @@ async function native(file) {
       ...(presses ? [`--press=${presses}`] : []), `--timeout-wall=${limit / 1000}`, file], {
         timeout: limit + 5000, env: { ...process.env, DYLD_INSERT_LIBRARIES: clockLibrary, RIPPLE_CLOCK: String(clock) },
       }).catch(() => {})
-  await Promise.all([
+  const last = [`--stencil-save=${join(folder, 'stencil')}`, `--screenshot-save=${join(folder, 'end.png')}`]
+  // A dump plays once, here and in Chrome, and is captured at its end.
+  if (isDump(file)) await run_('b', last)
+  else await Promise.all([
     run_('a', [`--screenshot-at=${times.map((time) => `${time}:${picture(time)}`).join()}`,
       `--dump-audio=${join(folder, 'sound.wav')}`, `--timeout-emulated=${end + 0.3}`]),
     // The stencil is saved where the run ends, and only together with a picture.
-    run_('b', [`--stencil-save=${join(folder, 'stencil')}`, `--screenshot-save=${join(folder, 'end.png')}`, `--timeout-emulated=${end}`]),
+    run_('b', [...last, `--timeout-emulated=${end}`]),
   ])
   const base64 = async (path) => (await readFile(path)).toString('base64')
   return {
-    pictures: await Promise.all(times.map((time) => base64(picture(time)))),
-    sound: await base64(join(folder, 'sound.wav')),
+    pictures: isDump(file) ? [await base64(join(folder, 'end.png'))] : await Promise.all(times.map((time) => base64(picture(time)))),
+    sound: isDump(file) ? null : await base64(join(folder, 'sound.wav')),
     stencil: await base64(join(folder, 'stencil')).catch(() => null),
   }
 }
@@ -104,9 +110,9 @@ async function compare({ pictures, sound, stencil, tolerance }) {
   }
 
   // A WAV file with a 44-byte header. The native run goes on a little longer.
-  const wave = decode(sound)
+  const wave = sound ? decode(sound) : new Uint8Array(44)
   const expected = new Int16Array(wave.buffer, 44, (wave.length - 44) >> 1)
-  const heard = ripple.captures.at(-1).sound
+  const heard = ripple.captures.at(-1).sound ?? []
   const length = Math.min(expected.length, heard.length)
   let first = -1, loudest = 0, audible = 0, worst = 0
   for (let i = 0; i < length; i++) {
@@ -146,7 +152,10 @@ async function check(browser, url, file) {
   const context = await browser.newContext()
   try {
     const page = await context.newPage()
-    await page.addInitScript((options) => (window.rippleOptions = options), { captures: times, presses, clock })
+    await page.addInitScript((options) => (window.rippleOptions = options), {
+      unthrottled: !values.realtime,
+      lab: { captures: isDump(file) ? '1' : times.join(), clock, ...(presses && { events: eventsFromPresses(presses) }) },
+    })
     const chrome = async () => {
       await page.goto(url)
       await page.setInputFiles('#file', file)
@@ -198,8 +207,8 @@ const percent = (value) => `${(value * 100).toFixed(2)}%`
 for (const { name, pictures, sound, stencil, wallMs, failures } of results.sort((a, b) => a.name.localeCompare(b.name))) {
   console.log(`${name}${wallMs ? `  (${(wallMs / 1000).toFixed(0)} s in Chrome)` : ''}  ${failures.length ? 'FAIL: ' + failures.join(', ') : 'ok'}`)
   for (const { at, share, any, max } of pictures ?? [])
-    console.log(`  ${String(at).padStart(6)} s  ${any ? `${percent(any)} of pixels differ, by ${max}/255 at most, ${percent(share)} by more than ${tolerance}` : 'identical picture'}`)
-  if (sound)
+    console.log(`  ${isDump(name) ? '  at end' : `${String(at).padStart(6)} s`}  ${any ? `${percent(any)} of pixels differ, by ${max}/255 at most, ${percent(share)} by more than ${tolerance}` : 'identical picture'}`)
+  if (sound?.seconds)
     console.log(`  sound     ${sound.first === null ? 'identical' : `differs from ${sound.first.toFixed(3)} s on, by ${sound.worst} at most`}` +
       ` over ${sound.seconds.toFixed(1)} s, loudest ${sound.loudest}, ${percent(sound.audible)} not silent`)
   if (stencil)

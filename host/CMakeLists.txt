@@ -1,5 +1,5 @@
 # The browser host, added to PPSSPP's own build with -DRIPPLE_HOST=<this folder>.
-add_executable(rippleppsspp host.cpp system.cpp ${CMAKE_SOURCE_DIR}/headless/Compare.cpp)
+add_executable(rippleppsspp host.cpp lab.cpp system.cpp ${CMAKE_SOURCE_DIR}/headless/Compare.cpp)
 target_link_libraries(rippleppsspp Core)
 
 set(assets ${CMAKE_SOURCE_DIR}/assets)

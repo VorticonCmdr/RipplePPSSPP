@@ -154,4 +154,5 @@ Confirmed on 2026-12-23.
   baseline. Displays that are not 60 Hz are still untested.
 - **P3 is done.** See the [results](docs/p3-results.md). The player is online at
   https://www.decompile.tools/RipplePPSSPP/.
-- **P4 is next.** The scripted level, fixed clock and picture comparison from P2 are a start.
+- **P4 is done.** See the [results](docs/p4-results.md).
+- **P5 is next.** It needs a demanding game to measure. Compare its hashes with the IR interpreter.

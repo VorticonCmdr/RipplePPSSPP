@@ -1,5 +1,6 @@
 import { checkFile } from './check.js'
 import { createControls } from './controls.js'
+import { createRecorder } from './recorder.js'
 import { createSaves } from './saves.js'
 
 const $ = (id) => document.getElementById(id)
@@ -19,6 +20,7 @@ let sound = null // { context, node, gain }
 let muted = false
 const captures = [] // Exact pictures and sound, for checks/pictures.mjs
 let stencil = null
+const labLog = [] // Hashes and times from exact runs, for lab/
 const errors = []
 const log = []
 let pausedByHand = false
@@ -157,6 +159,13 @@ function receive({ data }) {
     case 'capture':
       captures.push(data)
       break
+    case 'hash':
+    case 'mark':
+      labLog.push(data)
+      break
+    case 'input':
+      recorder?.add(data.event)
+      break
     case 'stencil':
       stencil = data
       break
@@ -217,10 +226,12 @@ async function open(file) {
   }
   try {
     const warning = await checkFile(file)
+    recorder?.open(file.name)
     start(file, {
       cpu: query.get('cpu') === 'interpreter' ? 'interpreter' : 'ir',
       unthrottled: query.has('unthrottled'),
-      ...window.rippleOptions, // Set by checks before a file is opened.
+      ...window.rippleOptions,
+      ...(recorder && { lab: { ...recorder.lab, ...window.rippleOptions?.lab } }), // Set by checks before a file is opened.
     })
     if (warning) showError(warning)
   } catch (error) {
@@ -283,6 +294,10 @@ const controls = createControls({
   toggleFullscreen,
   notice,
 })
+
+const recorder = query.has('record') ? createRecorder($('replay'), () => readStats().emulatedMs / 1000) : null
+// Loading a state would jump back in time, which a replay cannot follow.
+$('saves').hidden = Boolean(recorder)
 
 const receiveSaves = createSaves({
   ask: (load, slot) => worker.postMessage({ type: 'state', load, slot }),
@@ -360,6 +375,7 @@ window.ripple = {
     return startedAt
   },
   captures,
+  labLog,
   get raw() {
     return stats
   },

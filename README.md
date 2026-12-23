@@ -4,9 +4,10 @@ A browser PSP player for desktop Chrome, built on
 [PPSSPP](https://github.com/hrydgard/ppsspp). It is unofficial and not affiliated
 with the PPSSPP project. See the [work plan](PLAN.md).
 
-**Status: P3.** *Lemmings* plays in Chrome at full speed with sound, and saves are kept.
+**Status: P4.** *Lemmings* plays in Chrome at full speed with sound, and saves are kept.
 **[Open the player](https://www.decompile.tools/RipplePPSSPP/)** and pick your own game file.
-It stays on your computer. See the results of [P3](docs/p3-results.md), [P2](docs/p2-results.md),
+It stays on your computer. See the results of [P4](docs/p4-results.md),
+[P3](docs/p3-results.md), [P2](docs/p2-results.md),
 [P1](docs/p1-results.md) and [P0](docs/p0-results.md).
 
 ## Build and test
@@ -32,7 +33,21 @@ npm run check:units         # test sound playback, disc reads, ZIP files and fil
 npm run check:controls      # keyboard, gamepad, touch, full screen, pausing
 npm run check:saves         # save states, saves, export and import
 npm run check:play -- --press @presses.txt game.iso   # measure a scripted game
+npm run check:lab           # test recording, replaying and the benchmark's statistics
 ```
+
+`lab/` compares builds of the browser core. Copy `build/web` before a change to keep the old one.
+
+```sh
+npm run replay              # does every scene repeat itself exactly?
+npm run replay -- --a old   # does the new build behave like the old one?
+npm run bench -- --a old    # is it faster or slower?
+npm run dumps               # single frames against native OpenGL
+```
+
+Scenes are listed in `lab/scenes.json`, and your own games in the ignored `private/scenes.json`:
+`[{"name": "level", "file": "game.iso", "replay": "level.replay.json", "bench": [30, 45]}]`.
+To record a replay, open the player with `?record` in the address, play, and click **Save replay**.
 
 `python3 build.py site` collects a website in `build/site` that any file server can host,
 and `npm run check:site` tests it. The published player is the `gh-pages` branch.
