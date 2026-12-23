@@ -2,7 +2,7 @@
 
 **Saves survive a reload and a closed tab, for save states and for a game's own saves.** The player
 also has gamepad and touch controls, full screen, clear errors for wrong files, and a website build
-that works on a plain file server. It has not been published.
+that works on a plain file server. It is online at https://www.decompile.tools/RipplePPSSPP/.
 
 Measured on 2026-12-23 in headless Chrome 159.0.8154.113 on an Apple M1 Max.
 
@@ -46,8 +46,12 @@ serves them from a subfolder without special headers, as GitHub Pages would:
 - Nothing is requested from other sites, and pages outside the folder are left alone.
 - Files of two releases cannot mix, because their folders are named after their contents.
 
-**Before publishing:** choose where the site and its source go, set `SOURCE_URL` in `build.py`, commit,
-and build again. The GPL requires offering the source of exactly that build.
+The published site passed the same steps in Chrome, and *Lemmings* reached its menu at full speed with
+sound. No request went to another host, and nothing was uploaded.
+
+**The first visit depends on the connection.** Opening a program took 32 s and 76 s in two tries on the
+line used here, and 0.5 s on later visits. The emulator now loads as soon as the page opens, with a
+progress bar.
 
 ## Speed since P2
 

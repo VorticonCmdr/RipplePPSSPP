@@ -5,7 +5,8 @@ A browser PSP player for desktop Chrome, built on
 with the PPSSPP project. See the [work plan](PLAN.md).
 
 **Status: P3.** *Lemmings* plays in Chrome at full speed with sound, and saves are kept.
-The player is not online yet. See the results of [P3](docs/p3-results.md), [P2](docs/p2-results.md),
+**[Open the player](https://www.decompile.tools/RipplePPSSPP/)** and pick your own game file.
+It stays on your computer. See the results of [P3](docs/p3-results.md), [P2](docs/p2-results.md),
 [P1](docs/p1-results.md) and [P0](docs/p0-results.md).
 
 ## Build and test
@@ -34,7 +35,8 @@ npm run check:play -- --press @presses.txt game.iso   # measure a scripted game
 ```
 
 `python3 build.py site` collects a website in `build/site` that any file server can host,
-and `npm run check:site` tests it. Set `SOURCE_URL` in `build.py` before publishing.
+and `npm run check:site` tests it. The published player is the `gh-pages` branch.
+Commit first, then build the site, because its license page links to the commit.
 
 `vendor/ppsspp` stays untouched. Changes live in `patches/`, one per commit in
 the scratch repository `build/src`. Commit there, then run `python3 build.py export`.

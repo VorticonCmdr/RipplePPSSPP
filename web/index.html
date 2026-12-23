@@ -26,6 +26,10 @@
             <button class="primary" id="choose" disabled>Open program</button>
             <p>or drop a PSP program or disc image here</p>
           </div>
+          <div id="loading" hidden>
+            <p>Loading the emulator. This is only needed once.</p>
+            <progress id="progress" max="100" value="0" aria-label="Loading the emulator"></progress>
+          </div>
           <div id="drop" hidden>Drop to open</div>
         </div>
         <div id="touch" aria-hidden="true" hidden>

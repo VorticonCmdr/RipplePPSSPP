@@ -8,6 +8,7 @@ const query = new URLSearchParams(location.search)
 const states = ['booting', 'running', 'stopped', 'error']
 
 let worker = null
+let loaded = null // Percent of the emulator, or null once it is there.
 let stats = null
 let input = null
 let shared = null
@@ -53,6 +54,7 @@ function fail(message) {
   errors.push(message)
   showError(message)
   status('Stopped by an error', 'bad')
+  showLoading()
   $('pause').disabled = true
   $('reload').hidden = !worker
   controls.refresh()
@@ -108,8 +110,19 @@ function wakeSound() {
 addEventListener('pointerdown', wakeSound)
 addEventListener('keydown', wakeSound)
 
+function showLoading() {
+  if (phase === 'idle') status(loaded === null ? 'Ready' : `Loading the emulator, ${loaded}%`)
+  $('loading').hidden = loaded === null || phase !== 'starting'
+  $('progress').value = loaded ?? 100
+}
+
 function receive({ data }) {
   switch (data?.type) {
+    case 'loading':
+    case 'loaded':
+      loaded = data.percent ?? null
+      showLoading()
+      break
     case 'shared':
       stats = new Int32Array(data.buffer, data.stats, 16)
       input = new Int32Array(data.buffer, data.input, 4)
@@ -160,23 +173,9 @@ function receive({ data }) {
   }
 }
 
-function start(file, options = {}) {
-  if (!crossOriginIsolated) throw Error('This page is not cross-origin isolated.')
-  if (phase !== 'idle') throw Error('A program was already opened. Reload the page first.')
-  if (!file?.size) throw Error('This file is empty or cannot be read.')
-
+// The emulator is large, so its worker starts loading it right away.
+function load() {
   const url = coreUrl()
-  program = file.name || 'Program'
-  phase = 'starting'
-  $('welcome').hidden = true
-  $('error').hidden = true
-  $('choose').disabled = $('file').disabled = true
-  $('reload').hidden = false
-  status(`Starting ${program}`)
-  document.activeElement?.blur()
-  $('screen').focus({ preventScroll: true })
-
-  openSound().catch((error) => fail(`Sound could not be started: ${error.message}`))
   worker = new Worker(url, { type: 'module' })
   worker.onmessage = receive
   worker.onmessageerror = () => fail('The emulator sent a message this page cannot read.')
@@ -187,6 +186,25 @@ function start(file, options = {}) {
         ? `${event.message} (${event.filename}:${event.lineno})`
         : `The emulator could not be loaded from ${url.pathname}.`,
     )
+}
+
+function start(file, options = {}) {
+  if (!crossOriginIsolated) throw Error('This page is not cross-origin isolated.')
+  if (phase !== 'idle') throw Error('A program was already opened. Reload the page first.')
+  if (!file?.size) throw Error('This file is empty or cannot be read.')
+
+  program = file.name || 'Program'
+  phase = 'starting'
+  $('welcome').hidden = true
+  $('error').hidden = true
+  $('choose').disabled = $('file').disabled = true
+  $('reload').hidden = false
+  status(`Starting ${program}`)
+  showLoading()
+  document.activeElement?.blur()
+  $('screen').focus({ preventScroll: true })
+
+  openSound().catch((error) => fail(`Sound could not be started: ${error.message}`))
   const canvas = $('screen').transferControlToOffscreen()
   worker.postMessage({ type: 'start', canvas, file, name: program, options }, [canvas])
 }
@@ -316,7 +334,7 @@ addEventListener('drop', (event) => {
 let last = null
 setInterval(() => {
   const now = readStats()
-  if (!now) return
+  if (!now || phase === 'idle') return
   const time = performance.now()
   if (last) {
     const wall = time - last.time
@@ -358,6 +376,11 @@ window.ripple = {
 if (crossOriginIsolated) {
   $('choose').disabled = $('file').disabled = false
   status('Ready')
+  try {
+    load()
+  } catch (error) {
+    fail(error.message)
+  }
 } else {
   showError(
     'The player needs a current desktop Chrome with cross-origin isolation, which is not available here. ' +

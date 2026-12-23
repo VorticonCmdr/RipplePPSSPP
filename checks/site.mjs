@@ -112,6 +112,7 @@ async function check(own, files) {
   async function open(path) {
     const page = await context.newPage()
     page.loads = 0
+    page.from = log.length
     // Counted as requests, because a reload can come before the page has finished loading.
     page.on('request', (request) => (page.loads += request.isNavigationRequest() && request.frame() === page.mainFrame() ? 1 : 0))
     await page.goto(origin + path)
@@ -121,7 +122,6 @@ async function check(own, files) {
     page.waitForFunction(() => crossOriginIsolated && window.ripple, null, { timeout: 10000 }).then(() => true, () => false)
 
   async function play(page, visit) {
-    const from = log.length
     const time = performance.now()
     await page.setInputFiles('#file', program)
     await page
@@ -132,7 +132,7 @@ async function check(own, files) {
     await page.waitForTimeout(1500)
     const frames = (await page.evaluate(() => ripple.stats()?.frames)) - first.frames
     expect(first.phase === 'started' && frames > 10, `${visit}: cube.pbp starts in ${ms.toFixed(0)} ms, then ${frames} frames in 1.5 s ${first.errors}`)
-    const core = log.slice(from).filter(({ path }) => /\.(wasm|data)$/.test(path))
+    const core = log.slice(page.from).filter(({ path }) => /\.(wasm|data)$/.test(path))
     console.log(`      core files from the server: ${core.map(({ path, status }) => `${extname(path)} ${status}`).join(', ') || 'none, all cached'}`)
   }
 

@@ -13,9 +13,43 @@ let stick = null
 let slots = () => {}
 let core = null
 
-async function start({ canvas, file, name, options = {} }) {
-  const { default: createPPSSPP } = await import(module)
-  core = await createPPSSPP({
+// Both large files together, unpacked. Only for the progress display, so roughly right is enough.
+const downloadSize = 24.3e6
+
+// Loading begins with the page, not with the first program: on a slow line it takes a minute.
+const loading = load()
+loading.then(() => send({ type: 'loaded' }), fail)
+
+async function load() {
+  const plainFetch = fetch
+  let received = 0
+  let shown = 0
+  const count = async (response) => {
+    // A copy, so that Chrome still compiles the original while it arrives.
+    for await (const chunk of response.clone().body) {
+      received += chunk.length
+      const percent = Math.min(99, Math.floor((received / downloadSize) * 100))
+      if (percent > shown) send({ type: 'loading', percent: (shown = percent) })
+    }
+  }
+  globalThis.fetch = async (...args) => {
+    const response = await plainFetch(...args)
+    count(response).catch(() => {}) // Emscripten reports the error.
+    return response
+  }
+  try {
+    const { default: createPPSSPP } = await import(module)
+    core = await create(createPPSSPP)
+  } catch (error) {
+    console.error(error)
+    throw Error('The emulator could not be loaded. Check your connection and reload the page.')
+  } finally {
+    globalThis.fetch = plainFetch
+  }
+}
+
+const create = (createPPSSPP) =>
+  createPPSSPP({
     // The asset package is otherwise looked for next to this script.
     locateFile: (path) => new URL(path, module).href,
     onRipple: receive,
@@ -23,6 +57,13 @@ async function start({ canvas, file, name, options = {} }) {
     print: (line) => send({ type: 'log', line }),
     printErr: (line) => send({ type: 'log', line }),
   })
+
+async function start({ canvas, file, name, options = {} }) {
+  try {
+    await loading
+  } catch {
+    return // Already reported.
+  }
   const { FS, WORKERFS, GL } = core
   send({
     type: 'shared',
