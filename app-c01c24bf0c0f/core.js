@@ -3,7 +3,7 @@ import { claim, MemoryStick, openRoot } from './memstick.js'
 
 // The module worker. It loads the emulator, hands the canvas to the render thread and then only serves
 // file reads and thread starts, so nothing here depends on the page's own thread.
-const module = new URL('../core-26df2453afd3/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
+const module = new URL('../core-ae11db39a175/rippleppsspp.js', import.meta.url).href // build.py site changes the folder.
 const send = (message) => postMessage(message)
 const fail = (error) => send({ type: 'error', message: String(error?.message ?? error) })
 

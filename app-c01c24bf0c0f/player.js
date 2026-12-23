@@ -85,7 +85,7 @@ function readStats() {
 }
 
 function coreUrl() {
-  const url = new URL(query.get('core') || './app-b4569f743ffe/core.js', location.href)
+  const url = new URL(query.get('core') || './app-c01c24bf0c0f/core.js', location.href)
   if (url.origin !== location.origin) throw Error('The core must come from the same origin.')
   return url
 }
