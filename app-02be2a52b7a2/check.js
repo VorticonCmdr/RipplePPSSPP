@@ -16,7 +16,7 @@ export async function checkFile(file) {
 
   if (start.startsWith('PK')) throw Error('This is a ZIP file. Unpack it and open the game inside.')
   if (start.startsWith('Rar!') || start.startsWith('7z')) throw Error('This is an archive. Unpack it and open the game inside.')
-  if (start === 'MComprHD' || start.startsWith('CISO') || start.startsWith('~PSP') || start.startsWith('\x7fELF')) return ''
+  if (start === 'MComprHD' || start === 'PPSSPPGE' || start.startsWith('CISO') || start.startsWith('~PSP') || start.startsWith('\x7fELF')) return ''
 
   if (start.startsWith('\0PBP')) {
     const last = bytes.length >= 40 ? view.getUint32(36, true) : Infinity
