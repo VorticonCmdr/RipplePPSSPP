@@ -8,6 +8,7 @@
 
 #include "ppsspp_config.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <string>
@@ -179,6 +180,7 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	using namespace Draw;
 	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(DeviceOrientation::Landscape);
 	const double start = emscripten_get_now();
+	const u64 startUs = CoreTiming::GetGlobalTimeUs();
 
 	g_frameTiming.ComputePresentMode(draw, PSP_CoreParameter().fastForward);
 	draw->BeginFrame(DebugFlags::NONE);
@@ -201,8 +203,10 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	gpu->CopyDisplayToOutput(layout);
 	draw->EndFrame();
 	draw->Present(g_frameTiming.PresentMode());
-	// The longest frame since the page last set this to zero. The usual waiting comes after this point.
-	const int32_t spent = (int32_t)((emscripten_get_now() - start) * 1000.0);
+	// The longest frame since the page last set this to zero. The usual waiting comes after this point. But while
+	// the game shows nothing new, several refreshes pass above, with their waiting.
+	const double waited = std::max(0.0, (double)(CoreTiming::GetGlobalTimeUs() - startUs) - 1000000.0 / 59.94);
+	const int32_t spent = (int32_t)((emscripten_get_now() - start) * 1000.0 - waited);
 	if (spent > g_stats[SLOWEST_US]) {
 		g_stats[SLOWEST_US] = spent;
 	}

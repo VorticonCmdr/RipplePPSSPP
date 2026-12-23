@@ -32,6 +32,8 @@ are limited by graphics work. No demanding commercial game has been measured.
 | Longest frame in the median second | 4 ms | 2 ms |
 | Sound gaps | 0 | 0 |
 
+The longest frames are loading screens and mostly waiting, see [P6](p6-results.md).
+
 An unthrottled run up to second 45 of the level compiled 6690 blocks into 223 modules (2 MB) in 67 ms, at most
 1.6 ms at once.
 

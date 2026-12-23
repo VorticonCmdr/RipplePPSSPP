@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 13:13:50 +0100
+Subject: [PATCH] Use the SSE2 paths on WebAssembly
+
+Emscripten translates the intrinsics to WebAssembly SIMD. The rounding mode
+and the VFPU dot products keep their own versions.
+---
+ CMakeLists.txt                       | 2 +-
+ Core/MIPS/MIPS.cpp                   | 8 ++++----
+ Core/MIPS/MIPSVFPUUtils.cpp          | 4 ++--
+ ext/at3_standalone/atrac3plusdsp.cpp | 2 +-
+ ext/jpge/jpgd.cpp                    | 4 ++++
+ ppsspp_config.h                      | 3 ++-
+ 6 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d69d63b65a5754b7fe3b72e80d9879b9af399e13..0bc3ccb6a1d3d50d1f56ee9a4c3af7c4b2de3678 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -101,7 +101,7 @@ endif()
+ 
+ if(EMSCRIPTEN)
+ 	# Every object needs these for shared memory, SIMD and exceptions to link together.
+-	add_compile_options(-pthread -msimd128 -fwasm-exceptions)
++	add_compile_options(-pthread -msimd128 -msse4.1 -fwasm-exceptions)
+ 	# The JIT adds its functions to the table.
+ 	add_link_options(-pthread -msimd128 -fwasm-exceptions -sALLOW_TABLE_GROWTH=1)
+ 	set(X86_DEVICE OFF)
+diff --git a/Core/MIPS/MIPS.cpp b/Core/MIPS/MIPS.cpp
+index 5793e20fda49c933f90370e508f511ae9bcd5b4c..72ab192aa07e0f00e0caf7307196013c387be46d 100644
+--- a/Core/MIPS/MIPS.cpp
++++ b/Core/MIPS/MIPS.cpp
+@@ -98,7 +98,7 @@ static inline void ARM32WriteFPSCR(u32 fpscr) {
+ // to read the register. Our bits are cleared in it, in case a JIT's asm stub had already set them.
+ // Only the CPU thread calls these.
+ static bool g_hostModeSaved = false;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ static u32 g_savedHostMode;
+ #elif PPSSPP_ARCH(ARM64)
+ static u64 g_savedHostMode;
+@@ -115,7 +115,7 @@ void ApplyHostRoundingMode(const MIPSState *mips) {
+ 	}
+ 	int rmode = fcr1Bits & 3;
+ 	bool ftz = (fcr1Bits & 0x01000000) != 0;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ 	if (!g_hostModeSaved) {
+ 		g_savedHostMode = _mm_getcsr() & ~0xE040;
+ 		g_hostModeSaved = true;
+@@ -165,7 +165,7 @@ void ApplyHostRoundingMode(const MIPSState *mips) {
+ void RestoreHostRoundingMode(bool force) {
+ 	if (!g_hostModeSaved) {
+ 		if (force) {
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ 			_mm_setcsr(_mm_getcsr() & ~0xE040);
+ #elif PPSSPP_ARCH(ARM64)
+ 			ARM64WriteFPCR(ARM64ReadFPCR() & ~(7 << 22));
+@@ -178,7 +178,7 @@ void RestoreHostRoundingMode(bool force) {
+ 		return;
+ 	}
+ 	g_hostModeSaved = false;
+-#if PPSSPP_ARCH(SSE2)
++#if PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ 	_mm_setcsr(g_savedHostMode);
+ #elif PPSSPP_ARCH(ARM64)
+ 	ARM64WriteFPCR(g_savedHostMode);
+diff --git a/Core/MIPS/MIPSVFPUUtils.cpp b/Core/MIPS/MIPSVFPUUtils.cpp
+index 8e6a4a26d20385de182c6f0d060e1ba1a6d0dbe6..8985c22355f9fa164a1f1e568a91e4932027cf2f 100644
+--- a/Core/MIPS/MIPSVFPUUtils.cpp
++++ b/Core/MIPS/MIPSVFPUUtils.cpp
+@@ -1006,7 +1006,7 @@ static float vfpu_dot_neon(const float a[4], const float b[4]) {
+ 	return vfpu_dot_finish(vaddvq_s32(vsubq_s32(veorq_s32(v, sign), sign)), ehi);
+ }
+ 
+-#elif PPSSPP_ARCH(SSE2)
++#elif PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ 
+ // The reference, four lanes at a time. Bit-exact with it.
+ static float vfpu_dot_sse2(const float a[4], const float b[4]) {
+@@ -1186,7 +1186,7 @@ static bool vfpu_multi_dot_wasm(float out[4], const float block[16], const float
+ float vfpu_dot(const float a[4], const float b[4]) {
+ #if PPSSPP_ARCH(ARM64_NEON)
+ 	return vfpu_dot_neon(a, b);
+-#elif PPSSPP_ARCH(SSE2)
++#elif PPSSPP_ARCH(SSE2) && !PPSSPP_ARCH(WASM)
+ 	return vfpu_dot_sse2(a, b);
+ #elif PPSSPP_ARCH(LOONGARCH64_LSX)
+ 	return vfpu_dot_lsx(a, b);
+diff --git a/ext/at3_standalone/atrac3plusdsp.cpp b/ext/at3_standalone/atrac3plusdsp.cpp
+index cceb6f86a85f58e494aabcc6883ca5481bfd6f4c..f1fe145ad1c4fdc8ce0039b8279a9f45383721c5 100644
+--- a/ext/at3_standalone/atrac3plusdsp.cpp
++++ b/ext/at3_standalone/atrac3plusdsp.cpp
+@@ -27,7 +27,7 @@
+ 
+ #include "ppsspp_config.h"
+ 
+-#if PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
++#if PPSSPP_ARCH(SSE2)
+ 
+ #include <emmintrin.h>
+ 
+diff --git a/ext/jpge/jpgd.cpp b/ext/jpge/jpgd.cpp
+index 61487d1c51b4bad7fa3b63b02cb53063846df838..6755c23421808759f0ce2bd2a2b8cea22a824a67 100644
+--- a/ext/jpge/jpgd.cpp
++++ b/ext/jpge/jpgd.cpp
+@@ -30,6 +30,10 @@
+ #include <string.h>
+ #include <algorithm>
+ #include <assert.h>
++#if defined(__EMSCRIPTEN__)
++// Before the namespace that jpgd_idct.h is included in. Its SSE headers include others.
++#include <immintrin.h>
++#endif
+ 
+ #ifdef _MSC_VER
+ #pragma warning (disable : 4611) // warning C4611: interaction between '_setjmp' and C++ object destruction is non-portable
+diff --git a/ppsspp_config.h b/ppsspp_config.h
+index acf15bf8a11a73c0274ed879f356cd663c281875..07c6ec935ff153af83f31d6192037a91c604bcd7 100644
+--- a/ppsspp_config.h
++++ b/ppsspp_config.h
+@@ -9,8 +9,9 @@
+ 
+ // ARCH defines
+ #if defined(__EMSCRIPTEN__)
+-    // WebAssembly is an architecture of its own, not x86: no emulated SSE paths.
++    // WebAssembly is an architecture of its own, not x86. Emscripten translates the SSE2 intrinsics to its SIMD.
+     #define PPSSPP_ARCH_WASM 1
++    #define PPSSPP_ARCH_SSE2 1
+     #define PPSSPP_ARCH_32BIT 1
+ #elif defined(_M_IX86) || defined(__i386__)
+     #define PPSSPP_ARCH_X86 1

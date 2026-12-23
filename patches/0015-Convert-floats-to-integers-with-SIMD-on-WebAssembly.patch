@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 13:21:08 +0100
+Subject: [PATCH] Convert floats to integers with SIMD on WebAssembly
+
+Emscripten's versions of these two intrinsics go lane by lane.
+---
+ Common/Math/SIMDHeaders.h | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/Common/Math/SIMDHeaders.h b/Common/Math/SIMDHeaders.h
+index 8f710d6a3d52467e3037831f67dd4831fb92aecc..4fca57b72df70b2350c08cbada9100043c034254 100644
+--- a/Common/Math/SIMDHeaders.h
++++ b/Common/Math/SIMDHeaders.h
+@@ -24,6 +24,22 @@
+ #include <emmintrin.h>
+ #endif
+ 
++#if PPSSPP_ARCH(WASM)
++#include <wasm_simd128.h>
++
++// Emscripten converts these lane by lane, with branches. The same results as on x86: 0x80000000 for NaN and
++// whatever doesn't fit.
++static inline __m128i _mm_cvttps_epi32_wasm(__m128 v) {
++	const v128_t fits = wasm_f32x4_lt((v128_t)v, wasm_f32x4_const_splat(2147483648.0f));
++	return (__m128i)wasm_v128_bitselect(wasm_i32x4_trunc_sat_f32x4((v128_t)v), wasm_i32x4_const_splat(INT32_MIN), fits);
++}
++static inline __m128i _mm_cvtps_epi32_wasm(__m128 v) {
++	return _mm_cvttps_epi32_wasm((__m128)wasm_f32x4_nearest((v128_t)v));
++}
++#define _mm_cvttps_epi32 _mm_cvttps_epi32_wasm
++#define _mm_cvtps_epi32 _mm_cvtps_epi32_wasm
++#endif
++
+ #if PPSSPP_ARCH(ARM_NEON)
+ #if defined(_MSC_VER) && PPSSPP_ARCH(ARM64)
+ #include <arm64_neon.h>

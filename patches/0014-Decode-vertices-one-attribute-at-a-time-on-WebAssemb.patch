@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RipplePPSSPP <noreply@localhost>
+Date: Wed, 23 Dec 2026 13:19:07 +0100
+Subject: [PATCH] Decode vertices one attribute at a time on WebAssembly
+
+There is no vertex decoder JIT here. Instead of calling the steps for each
+vertex, this runs one loop per attribute over all of them, with SIMD for
+the common formats. TestVertexBatches compares it with the steps.
+---
+ GPU/Common/VertexDecoderCommon.cpp | 282 +++++++++++++++++++++++++++--
+ GPU/Common/VertexDecoderCommon.h   |   8 +
+ unittest/TestVertexJit.cpp         |  59 ++++++
+ unittest/TestVertexJit.h           |   1 +
+ unittest/UnitTest.cpp              |   1 +
+ 5 files changed, 340 insertions(+), 11 deletions(-)
+
+diff --git a/GPU/Common/VertexDecoderCommon.cpp b/GPU/Common/VertexDecoderCommon.cpp
+index c6cbbac3a01cf0f8b080245e8ff0a2aad9319e09..246d737061ab311ab6541d0e56dfe2a446d67f83 100644
+--- a/GPU/Common/VertexDecoderCommon.cpp
++++ b/GPU/Common/VertexDecoderCommon.cpp
+@@ -17,6 +17,10 @@
+ 
+ #include "ppsspp_config.h"
+ 
++#if PPSSPP_ARCH(WASM)
++#include <wasm_simd128.h>
++#endif
++
+ #include <algorithm>
+ #include <cmath>
+ #include <vector>
+@@ -1225,6 +1229,11 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options,
+ 	fmt_ = fmt;
+ 	throughmode = (fmt & GE_VTYPE_THROUGH) != 0;
+ 	numSteps_ = 0;
++	numBatches_ = 0;
++#if PPSSPP_ARCH(WASM)
++	// There's no JIT for these. ChooseBatches() instead.
++	jitCache = nullptr;
++#endif
+ 
+ 	biggest = 0;
+ 	size = 0;
+@@ -1430,6 +1439,11 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options,
+ 	}
+ #endif
+ 
++#if PPSSPP_ARCH(WASM)
++	if (!callerSkins)
++		ChooseBatches();
++#endif
++
+ 	// Attempt to JIT as well. But only do that if the main CPU JIT is enabled, in order to aid
+ 	// debugging attempts - if the main JIT doesn't work, this one won't do any better, probably.
+ 	if (jitCache) {
+@@ -1446,6 +1460,257 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options,
+ 	}
+ }
+ 
++#if PPSSPP_ARCH(WASM)
++
++// Runs f(src, dst) on one attribute of every vertex.
++template <class F>
++static inline void ForEachVertex(const VertexDecoder *dec, const u8 *src, int srcOffset, u8 *dst, int dstOffset, int count, F f) {
++	const int srcStride = dec->size;
++	const int dstStride = dec->decFmt.stride;
++	src += srcOffset;
++	dst += dstOffset;
++	for (int i = 0; i < count; i++) {
++		f(src, dst);
++		src += srcStride;
++		dst += dstStride;
++	}
++}
++
++// These may read a few bytes too many, which is harmless in WebAssembly's memory.
++static inline v128_t LoadS8(const u8 *src) {
++	return wasm_i32x4_extend_low_i16x8(wasm_i16x8_extend_low_i8x16(wasm_v128_load32_zero(src)));
++}
++static inline v128_t LoadS16(const u8 *src) {
++	return wasm_i32x4_load16x4(src);
++}
++static inline v128_t LoadUV(const u8 *src, u8) {
++	return wasm_f32x4_convert_i32x4(wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(wasm_v128_load16_lane(src, wasm_i32x4_const_splat(0), 0))));
++}
++static inline v128_t LoadUV(const u8 *src, u16) {
++	return wasm_f32x4_convert_i32x4(wasm_u32x4_extend_low_u16x8(wasm_v128_load32_zero(src)));
++}
++static inline v128_t LoadUV(const u8 *src, float) {
++	return wasm_v128_load64_zero(src);
++}
++
++template <class T, int DIVISOR>
++static void Batch_Tc(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->tcoff, dst, dec->decFmt.uvoff, count, [](const u8 *src, u8 *dst) {
++		v128_t uv = LoadUV(src, T());
++		if constexpr (DIVISOR != 1)
++			uv = wasm_f32x4_mul(uv, wasm_f32x4_const_splat(1.0f / DIVISOR));
++		wasm_v128_store64_lane(dst, uv, 0);
++	});
++}
++
++template <class T, int DIVISOR>
++static void Batch_TcPrescale(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	const UVScale &uvScale = *dec->prescaleUV_;
++	const v128_t scale = wasm_f32x4_make(uvScale.uScale, uvScale.vScale, 0.0f, 0.0f);
++	const v128_t offset = wasm_f32x4_make(uvScale.uOff, uvScale.vOff, 0.0f, 0.0f);
++	ForEachVertex(dec, src, dec->tcoff, dst, dec->decFmt.uvoff, count, [=](const u8 *src, u8 *dst) {
++		v128_t uv = LoadUV(src, T());
++		if constexpr (DIVISOR != 1)
++			uv = wasm_f32x4_mul(uv, wasm_f32x4_const_splat(1.0f / DIVISOR));
++		wasm_v128_store64_lane(dst, wasm_f32x4_add(wasm_f32x4_mul(uv, scale), offset), 0);
++	});
++}
++
++static void Batch_TcU16Through(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	v128_t least = wasm_i16x8_const_splat(-1), most = wasm_i16x8_const_splat(0);
++	ForEachVertex(dec, src, dec->tcoff, dst, dec->decFmt.uvoff, count, [&](const u8 *src, u8 *dst) {
++		const v128_t uv = wasm_v128_load32_zero(src);
++		least = wasm_u16x8_min(least, uv);
++		most = wasm_u16x8_max(most, uv);
++		wasm_v128_store64_lane(dst, wasm_f32x4_convert_i32x4(wasm_u32x4_extend_low_u16x8(uv)), 0);
++	});
++	KnownVertexBounds &bounds = gstate_c.vertBounds;
++	bounds.minU = std::min(bounds.minU, (u16)wasm_u16x8_extract_lane(least, 0));
++	bounds.maxU = std::max(bounds.maxU, (u16)wasm_u16x8_extract_lane(most, 0));
++	bounds.minV = std::min(bounds.minV, (u16)wasm_u16x8_extract_lane(least, 1));
++	bounds.maxV = std::max(bounds.maxV, (u16)wasm_u16x8_extract_lane(most, 1));
++}
++
++template <class T, u32 ALPHA, u32 CONVERT(T)>
++static void Batch_Color(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	u32 all = ALPHA;
++	ForEachVertex(dec, src, dec->coloff, dst, dec->decFmt.c0off, count, [&](const u8 *src, u8 *dst) {
++		const T color = *(const T *)src;
++		all &= color;
++		*(u32 *)dst = CONVERT(color);
++	});
++	if (all != ALPHA)
++		gstate_c.vertexFullAlpha = false;
++}
++
++static u32 SameColor(u32 color) { return color; }
++
++static void Batch_NormalS8(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->nrmoff, dst, dec->decFmt.nrmoff, count, [](const u8 *src, u8 *dst) {
++		*(u32 *)dst = LoadU32Unaligned(src) & 0x00FFFFFF;
++	});
++}
++
++static void Batch_NormalS8ToFloat(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->nrmoff, dst, dec->decFmt.nrmoff, count, [](const u8 *src, u8 *dst) {
++		const v128_t normal = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(LoadS8(src)), wasm_f32x4_const_splat(1.0f / 128.0f));
++		wasm_v128_store64_lane(dst, normal, 0);
++		wasm_v128_store32_lane(dst + 8, normal, 2);
++	});
++}
++
++static void Batch_NormalS16(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->nrmoff, dst, dec->decFmt.nrmoff, count, [](const u8 *src, u8 *dst) {
++		wasm_v128_store64_lane(dst, wasm_v128_and(wasm_v128_load64_zero(src), wasm_i32x4_const(-1, 0xFFFF, 0, 0)), 0);
++	});
++}
++
++static void Batch_NormalFloat(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->nrmoff, dst, dec->decFmt.nrmoff, count, [](const u8 *src, u8 *dst) {
++		memcpy(dst, src, 12);
++	});
++}
++
++// The positions are last in the decoded vertex. These write 4 bytes more, into the next vertex, so they go first.
++
++static void Batch_PosS8(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->posoff, dst, dec->decFmt.posoff, count, [](const u8 *src, u8 *dst) {
++		wasm_v128_store(dst, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(LoadS8(src)), wasm_f32x4_const_splat(1.0f / 128.0f)));
++	});
++}
++
++static void Batch_PosS16(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->posoff, dst, dec->decFmt.posoff, count, [](const u8 *src, u8 *dst) {
++		wasm_v128_store(dst, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(LoadS16(src)), wasm_f32x4_const_splat(1.0f / 32768.0f)));
++	});
++}
++
++static void Batch_PosS16Through(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, dec->posoff, dst, dec->decFmt.posoff, count, [](const u8 *src, u8 *dst) {
++		// The depth is unsigned.
++		wasm_v128_store(dst, wasm_f32x4_convert_i32x4(wasm_v128_and(LoadS16(src), wasm_i32x4_const(-1, -1, 0xFFFF, 0))));
++	});
++}
++
++// One or more steps as they are, vertex by vertex.
++template <StepFunction... STEPS>
++static void Batch_Steps(const VertexDecoder *dec, const u8 *src, u8 *dst, int count) {
++	ForEachVertex(dec, src, 0, dst, 0, count, [=](const u8 *src, u8 *dst) {
++		(STEPS(dec, src, dst), ...);
++	});
++}
++
++struct BatchLookup {
++	StepFunction step;
++	BatchFunction batch;
++};
++
++static const BatchLookup batchLookup[] = {
++	{&VertexDecoder::Step_TcU8ToFloat, &Batch_Tc<u8, 128>},
++	{&VertexDecoder::Step_TcU16ToFloat, &Batch_Tc<u16, 32768>},
++	{&VertexDecoder::Step_TcU16DoubleToFloat, &Batch_Tc<u16, 16384>},
++	{&VertexDecoder::Step_TcFloat, &Batch_Tc<float, 1>},
++	{&VertexDecoder::Step_TcFloatThrough, &Batch_Tc<float, 1>},
++	{&VertexDecoder::Step_TcU16ThroughToFloat, &Batch_TcU16Through},
++	{&VertexDecoder::Step_TcU8Prescale, &Batch_TcPrescale<u8, 128>},
++	{&VertexDecoder::Step_TcU16Prescale, &Batch_TcPrescale<u16, 32768>},
++	{&VertexDecoder::Step_TcU16DoublePrescale, &Batch_TcPrescale<u16, 16384>},
++	{&VertexDecoder::Step_TcFloatPrescale, &Batch_TcPrescale<float, 1>},
++	{&VertexDecoder::Step_Color565, &Batch_Color<u16, 0, RGB565ToRGBA8888>},
++	{&VertexDecoder::Step_Color5551, &Batch_Color<u16, 0x8000, RGBA5551ToRGBA8888>},
++	{&VertexDecoder::Step_Color4444, &Batch_Color<u16, 0xF000, RGBA4444ToRGBA8888>},
++	{&VertexDecoder::Step_Color8888, &Batch_Color<u32, 0xFF000000, SameColor>},
++	{&VertexDecoder::Step_NormalS8, &Batch_NormalS8},
++	{&VertexDecoder::Step_NormalS8ToFloat, &Batch_NormalS8ToFloat},
++	{&VertexDecoder::Step_NormalS16, &Batch_NormalS16},
++	{&VertexDecoder::Step_NormalFloat, &Batch_NormalFloat},
++	{&VertexDecoder::Step_PosS8, &Batch_PosS8},
++	{&VertexDecoder::Step_PosS16, &Batch_PosS16},
++	{&VertexDecoder::Step_PosFloat, &Batch_Steps<&VertexDecoder::Step_PosFloat>},
++	{&VertexDecoder::Step_PosS8Through, &Batch_Steps<&VertexDecoder::Step_PosS8Through>},
++	{&VertexDecoder::Step_PosS16Through, &Batch_PosS16Through},
++	{&VertexDecoder::Step_PosFloatThrough, &Batch_Steps<&VertexDecoder::Step_PosFloatThrough>},
++};
++
++static BatchFunction FindBatch(StepFunction step) {
++	for (const BatchLookup &entry : batchLookup) {
++		if (entry.step == step)
++			return entry.batch;
++	}
++	return nullptr;
++}
++
++// Skinning goes through one matrix, so its steps stay together.
++template <StepFunction WEIGHTS, StepFunction NORMAL>
++static BatchFunction SkinBatch(int pos) {
++	switch (pos) {
++	case 1: return &Batch_Steps<WEIGHTS, NORMAL, &VertexDecoder::Step_PosS8Skin>;
++	case 2: return &Batch_Steps<WEIGHTS, NORMAL, &VertexDecoder::Step_PosS16Skin>;
++	case 3: return &Batch_Steps<WEIGHTS, NORMAL, &VertexDecoder::Step_PosFloatSkin>;
++	default: return nullptr;
++	}
++}
++
++template <StepFunction WEIGHTS>
++static BatchFunction SkinBatch(int nrm, int pos) {
++	switch (nrm) {
++	case 0: return SkinBatch<WEIGHTS, &VertexDecoder::Step_ColorInvalid>(pos);  // Does nothing.
++	case 1: return SkinBatch<WEIGHTS, &VertexDecoder::Step_NormalS8Skin>(pos);
++	case 2: return SkinBatch<WEIGHTS, &VertexDecoder::Step_NormalS16Skin>(pos);
++	default: return SkinBatch<WEIGHTS, &VertexDecoder::Step_NormalFloatSkin>(pos);
++	}
++}
++
++static BatchFunction FindSkinBatch(int weights, int nrm, int pos) {
++	switch (weights) {
++	case 1: return SkinBatch<&VertexDecoder::Step_WeightsU8Skin>(nrm, pos);
++	case 2: return SkinBatch<&VertexDecoder::Step_WeightsU16Skin>(nrm, pos);
++	default: return SkinBatch<&VertexDecoder::Step_WeightsFloatSkin>(nrm, pos);
++	}
++}
++
++void VertexDecoder::ChooseBatches() {
++	numBatches_ = 0;
++	// Weights in through mode only apply to the normals, which nothing uses.
++	if (morphcount != 1 || numSteps_ == 0 || (skinInDecode && throughmode))
++		return;
++	int first = 0, end = numSteps_ - 1;
++	BatchFunction batches[4]{};
++	int count = 0;
++	if (skinInDecode) {
++		batches[count++] = FindSkinBatch(weighttype, nrm, pos);
++		first++;
++		end -= nrm ? 1 : 0;
++	} else {
++		batches[count++] = FindBatch(steps_[end]);
++	}
++	for (int i = first; i < end; i++)
++		batches[count++] = FindBatch(steps_[i]);
++	for (int i = 0; i < count; i++) {
++		if (!batches[i])
++			return;
++		batches_[i] = batches[i];
++	}
++	numBatches_ = count;
++}
++
++#endif
++
++void VertexDecoder::DecodeSteps(u8 *decodedptr, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const {
++	const int stride = decFmt.stride;
++	const u8 *ptr = startPtr;
++	u8 *decoded = decodedptr;
++	prescaleUV_ = uvScaleOffset;
++	const int steps = numSteps_;
++	for (; count; count--) {
++		for (int i = 0; i < steps; i++) {
++			steps_[i](this, ptr, decoded);
++		}
++		ptr += size;
++		decoded += stride;
++	}
++}
++
+ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const {
+ 	// Decode the vertices within the found bounds, once each
+ 	// decoded_ and ptr_ are used in the steps, so can't be turned into locals for speed.
+@@ -1469,19 +1734,14 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
+ 	if (jitted_ && !validateJit) {
+ 		// We've compiled the steps into optimized machine code, so just jump!
+ 		jitted_(startPtr, decodedptr, count, uvScaleOffset);
+-	} else {
+-		const u8 *ptr = startPtr;
+-		u8 *decoded = decodedptr;
++	} else if (numBatches_) {
+ 		prescaleUV_ = uvScaleOffset;
+-		// Interpret the decode steps
+-		const int steps = numSteps_;
+-		for (; count; count--) {
+-			for (int i = 0; i < steps; i++) {
+-				steps_[i](this, ptr, decoded);
+-			}
+-			ptr += size;
+-			decoded += stride;
++		for (int i = 0; i < numBatches_; i++) {
++			batches_[i](this, startPtr, decodedptr, count);
+ 		}
++	} else {
++		// Interpret the decode steps
++		DecodeSteps(decodedptr, startPtr, uvScaleOffset, count);
+ 		if (jitted_ && validateJit) {
+ 			CompareToJit(startPtr, decodedptr, count, uvScaleOffset);
+ 		}
+diff --git a/GPU/Common/VertexDecoderCommon.h b/GPU/Common/VertexDecoderCommon.h
+index 4296e8ae312354edf1927c52d53c76737deed6a8..314e8083d9a7cfe9da15a326f0337c7b7b5edb55 100644
+--- a/GPU/Common/VertexDecoderCommon.h
++++ b/GPU/Common/VertexDecoderCommon.h
+@@ -157,6 +157,7 @@ class VertexDecoder;
+ class VertexDecoderJitCache;
+ 
+ typedef void (*StepFunction)(const VertexDecoder *dec, const u8 *ptr, u8 *decoded);
++typedef void (*BatchFunction)(const VertexDecoder *dec, const u8 *src, u8 *dst, int count);
+ typedef void (VertexDecoderJitCache::*JitStepFunction)();
+ 
+ struct JitLookup {
+@@ -214,6 +215,8 @@ class VertexDecoder {
+ 	// the end of the buffer, so make sure you have some extra space there (that you can safely overwrite after Decode).
+ 	// In VulkanPushBuffer / GLPushBuffer, use the slack parameter. Why not 256, that should cover every case.
+ 	void DecodeVerts(u8 *decoded, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const;
++	// The same, always interpreting the steps.
++	void DecodeSteps(u8 *decoded, const u8 *startPtr, const UVScale *uvScaleOffset, int count) const;
+ 
+ 	int VertexSize() const { return size; }  // PSP format size
+ 
+@@ -318,6 +321,10 @@ class VertexDecoder {
+ 	StepFunction steps_[5]{};
+ 	int numSteps_;
+ 
++	// Without a JIT: each of these does one or more of the steps for all vertices. None if a step has no such version.
++	BatchFunction batches_[4]{};
++	int numBatches_ = 0;
++
+ 	u32 fmt_;
+ 	DecVtxFormat decFmt;
+ 
+@@ -351,6 +358,7 @@ class VertexDecoder {
+ 	friend class VertexDecoderJitCache;
+ 
+ private:
++	void ChooseBatches();
+ 	void CompareToJit(const u8 *startPtr, u8 *decodedptr, int count, const UVScale *uvScaleOffset) const;
+ };
+ 
+diff --git a/unittest/TestVertexJit.cpp b/unittest/TestVertexJit.cpp
+index 31361dde50ca5f9779a2b3e97ad2849dfce165d7..eaef5a25b0d09be1d92f6df94efa2f7b75adfebd 100644
+--- a/unittest/TestVertexJit.cpp
++++ b/unittest/TestVertexJit.cpp
+@@ -1105,6 +1105,65 @@ static VertexTestFunc vertdecTestFuncs[] = {
+ 	&TestVertexJitMatchesSteps,
+ };
+ 
++// Every vertex format against its steps, byte for byte: the versions that take all vertices at once.
++bool TestVertexBatches() {
++	constexpr int COUNT = 7;
++	std::vector<float> source(COUNT * 256);
++	std::vector<u8> expected(COUNT * 64 + 256), actual(COUNT * 64 + 256);
++	const UVScale uvScale{ 1.7f, 0.3f, -0.2f, 5.5f };
++	u32 seed = 1;
++	auto random = [&] {
++		seed = seed * 1664525 + 1013904223;
++		return (float)(seed >> 8) / 16777216.0f;
++	};
++	for (float &matrix : gstate.boneMatrix)
++		matrix = random() * 4.0f - 2.0f;
++	int tested = 0, batched = 0;
++	for (u32 bits = 0; bits < 0x800; bits++) {
++		for (int mode = 0; mode < 8; mode++) {
++			const u32 through = (mode & 1) ? GE_VTYPE_THROUGH : 0;
++			const u32 weights = (mode & 2) ? 2 << 14 : 0;
++			const u32 vtype = bits | through | weights;
++			VertexDecoderOptions options{};
++			options.expand8BitNormalsToFloat = (mode & 4) != 0;
++			VertexDecoder dec{};
++			if (!(bits & GE_VTYPE_POS_MASK))
++				continue;
++			dec.SetVertexType(GetVertTypeID(vtype, (mode & 2) ? GE_TEXMAP_TEXTURE_COORDS : GE_TEXMAP_ENVIRONMENT_MAP), options);
++			for (float &value : source)
++				value = through ? random() * 80000.0f - 5000.0f : random() * 4.0f - 2.0f;
++			// Opaque colors, sometimes.
++			if (mode & 4) {
++				for (int i = 0; dec.col && i < COUNT; i++)
++					memset((u8 *)source.data() + i * dec.VertexSize() + dec.coloff, 0xFF, dec.col == 7 ? 4 : 2);
++			}
++			auto decode = [&](std::vector<u8> &out, bool steps) {
++				std::fill(out.begin(), out.end(), 0xCC);
++				gstate_c.vertexFullAlpha = true;
++				gstate_c.vertBounds.minU = gstate_c.vertBounds.minV = 512;
++				gstate_c.vertBounds.maxU = gstate_c.vertBounds.maxV = 0;
++				if (steps)
++					dec.DecodeSteps(out.data(), (const u8 *)source.data(), &uvScale, COUNT);
++				else
++					dec.DecodeVerts(out.data(), (const u8 *)source.data(), &uvScale, COUNT);
++				return std::make_tuple(gstate_c.vertexFullAlpha, gstate_c.vertBounds.minU, gstate_c.vertBounds.minV, gstate_c.vertBounds.maxU, gstate_c.vertBounds.maxV);
++			};
++			const bool floatThrough = through && dec.tc == 3;  // DecodeVerts finds these bounds itself.
++			const auto stepState = decode(expected, true);
++			const auto state = decode(actual, false);
++			tested++;
++			batched += dec.numBatches_ != 0;
++			// The padding after a normal is not defined, and there is none in what is compared otherwise.
++			if (!dec.jitted_ && (memcmp(expected.data(), actual.data(), dec.GetDecVtxFmt().stride * COUNT) != 0 || (!floatThrough && state != stepState))) {
++				printf("Vertex type %08x, mode %d: decoded differently than by its steps\n", vtype, mode);
++				return false;
++			}
++		}
++	}
++	printf("%d vertex types, %d in batches\n", tested, batched);
++	return true;
++}
++
+ bool TestVertexJit() {
+ 	VertexDecoderTestHarness dec;
+ 	/*for (int i = 0; i < 100; ++i) {
+diff --git a/unittest/TestVertexJit.h b/unittest/TestVertexJit.h
+index c4ddcf90f0d1c167b30c77300842b70ef45e3d32..4fe50f9544d8f3ad52eb1f8ce0733769d7b20ae2 100644
+--- a/unittest/TestVertexJit.h
++++ b/unittest/TestVertexJit.h
+@@ -18,3 +18,4 @@
+ #pragma once
+ 
+ bool TestVertexJit();
++bool TestVertexBatches();
+diff --git a/unittest/UnitTest.cpp b/unittest/UnitTest.cpp
+index cc435008d71cdea42d4aa9542dcd72ec3b1aa2ca..4679c72c3cc7be2661fc5b699c604b40086cad06 100644
+--- a/unittest/UnitTest.cpp
++++ b/unittest/UnitTest.cpp
+@@ -5493,6 +5493,7 @@ TestItem availableTests[] = {
+ 	TEST_ITEM(LoongArch64Emitter),
+ #endif
+ 	TEST_ITEM(VertexJit),
++	TEST_ITEM(VertexBatches),
+ 	TEST_ITEM(BoundingBoxFast),
+ 	TEST_ITEM(DepthRaster),
+ 	TEST_ITEM(VFPUSinCos),

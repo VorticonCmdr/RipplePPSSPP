@@ -1,6 +1,6 @@
 // Where does the time go? Samples every thread of the emulator during the part of a scene that a benchmark
 // measures, and lists the functions with the most time of their own.
-//   node lab/profile.mjs [--build dir] [--cpu jit] [--top 30] [--thread n] scene
+//   node lab/profile.mjs [--build dir] [--cpu jit] [--top 30] [--seconds from-to] scene
 // Function names need the build that lab/names.sh makes: --build build/web-names
 import { createServer } from 'node:net'
 import { resolve } from 'node:path'
@@ -15,6 +15,7 @@ const { values, positionals } = parseArgs({
     cpu: { type: 'string', default: 'jit' },
     top: { type: 'string', default: '30' },
     list: { type: 'string', multiple: true },
+    seconds: { type: 'string' },
   },
 })
 const [scene] = (await readScenes(values.list ?? defaultLists(), positionals)).filter(({ bench }) => bench)
@@ -53,7 +54,7 @@ try {
   }
   await follow()
 
-  const [from, to] = scene.bench
+  const [from, to] = values.seconds?.split('-').map(Number) ?? scene.bench
   let begun
   const profiles = []
   const { jit } = await runScene(browser, `${url}a/`, scene, {

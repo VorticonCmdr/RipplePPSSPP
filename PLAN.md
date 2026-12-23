@@ -156,4 +156,5 @@ Confirmed on 2026-12-23.
   https://www.decompile.tools/RipplePPSSPP/.
 - **P4 is done.** See the [results](docs/p4-results.md).
 - **P5 is done.** See the [results](docs/p5-results.md). No demanding commercial game has been measured yet.
-- **P6 is next.** Start with vertex decoding and the software transform, which now take the most time.
+- **P6 is done.** See the [results](docs/p6-results.md).
+- **P7 is next.**
