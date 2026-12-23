@@ -78,6 +78,8 @@ export async function serve({ port = 0, games = {}, fixtures = false, builds = {
     } catch {
       // Missing files and malformed URLs are both simply not found.
     }
+    // The browser gave up on the file just before it was sent.
+    if (res.headersSent) return res.destroy()
     res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found\n')
   })
   await new Promise((ok, fail) => server.once('error', fail).listen(port, '127.0.0.1', ok))

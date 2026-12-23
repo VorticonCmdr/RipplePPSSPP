@@ -157,4 +157,5 @@ Confirmed on 2026-12-23.
 - **P4 is done.** See the [results](docs/p4-results.md).
 - **P5 is done.** See the [results](docs/p5-results.md). No demanding commercial game has been measured yet.
 - **P6 is done.** See the [results](docs/p6-results.md).
-- **P7 is next.**
+- **P7 is done.** See the [results](docs/p7-results.md). FFmpeg is always included, because it is small.
+- **P8 (phones) is optional**, and P9 has the extras.

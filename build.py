@@ -35,7 +35,7 @@ SUBMODULES = '''SDL/macOS assets/debugger ext/OpenXR-SDK ext/SPIRV-Cross ext/aem
 ext/cpu_features ext/discord-rpc ext/freetype ext/glslang ext/libchdr ext/lua ext/miniupnp ext/nanosvg
 ext/rapidjson ext/rcheevos ext/zstd pspautotests'''.split()
 OPTIONS = ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DHEADLESS=ON', '-DHEADLESS_CROSS=ON', '-DUNITTEST=ON',
-           '-DUSE_FFMPEG=OFF', '-DUSE_DISCORD=OFF', '-DUSE_MINIUPNPC=OFF', '-DUSE_SYSTEM_LIBPNG=OFF']
+           '-DUSE_FFMPEG=ON', '-DUSE_DISCORD=OFF', '-DUSE_MINIUPNPC=OFF', '-DUSE_SYSTEM_LIBPNG=OFF']
 # Not needed for Wasm. Running the tests also leaves logs in pspautotests.
 NOT_COPIED = ('.git', '*.framework', 'pspautotests')
 # Where visitors find the source code of the site, such as 'https://github.com/<name>/<repository>'.
