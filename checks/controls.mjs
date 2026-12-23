@@ -353,7 +353,7 @@ async function fullscreen() {
   await page.evaluate(() => {
     window.masks = []
     const store = Atomics.store
-    Atomics.store = (array, index, value) => (index === 0 && masks.push(value), store(array, index, value))
+    Atomics.store = (array, index, value) => (array === ripple.input && index === 0 && masks.push(value), store(array, index, value))
   })
   await page.keyboard.press('KeyF')
   await page.waitForFunction(() => document.fullscreenElement)
@@ -443,8 +443,58 @@ async function pausing() {
   await late.context.close()
 }
 
+// What web/pointing.js tells the emulator about the mouse. The fake core never offers pointing by itself.
+async function mouse() {
+  const { page, context } = await open()
+  const read = () => page.evaluate(() => [...new Int32Array(ripple.input.buffer, ripple.input.byteOffset + 16, 4)])
+  const offer = (on) => page.evaluate((on) => Atomics.store(ripple.raw, 14, on), Number(on))
+  const box = await page.locator('#screen').boundingBox()
+  const move = (x, y) => page.mouse.move(box.x + box.width * x, box.y + box.height * y)
+  await page.evaluate(() => new Int32Array(ripple.input.buffer, ripple.input.byteOffset + 16, 4).set([-16, -16, 0, 0]))
+
+  await move(0.5, 0.5)
+  await page.mouse.down()
+  await page.mouse.up()
+  assert.deepEqual(await read(), [-16, -16, 0, 0], 'no effect unless the game supports it')
+
+  await offer(true)
+  await move(0.25, 0.75)
+  const [x, y] = await read()
+  assert(Math.abs(x - 120 * 16) <= 16 && Math.abs(y - 204 * 16) <= 16, `a quarter from the left (${x}, ${y})`)
+  await page.mouse.down()
+  assert.equal((await read())[2], 1, 'button down')
+  await page.mouse.up()
+  assert.equal((await read())[2], 2, 'button up')
+  await page.mouse.down({ button: 'right' })
+  await page.mouse.up({ button: 'right' })
+  assert.equal((await read())[2], 2, 'only the left button counts')
+  await page.mouse.wheel(0, 100)
+  await page.mouse.wheel(0, -100)
+  await page.mouse.wheel(0, -100)
+  await page.waitForFunction(() => new Int32Array(ripple.input.buffer, ripple.input.byteOffset + 16, 4)[3] === -1)
+
+  await page.mouse.down()
+  await page.evaluate(() => dispatchEvent(new Event('blur')))
+  assert.deepEqual((await read()).slice(0, 3), [-16, -16, 4], 'losing focus lets go')
+  await page.mouse.up()
+  assert.equal((await read())[2], 4, 'and only once')
+
+  await move(0.5, 0.5)
+  await page.click('#pause')
+  await move(0.4, 0.4)
+  await page.mouse.down()
+  await page.mouse.up()
+  assert.equal((await read())[2], 4, 'no clicks while paused')
+  await page.click('#pause')
+  await move(0.5, 0.5)
+  assert((await read())[0] > 0)
+  await page.mouse.move(2, 2)
+  assert.deepEqual((await read()).slice(0, 2), [-16, -16], 'outside the picture')
+  await context.close()
+}
+
 let failed = 0
-for (const check of [keyboard, gamepad, touches, smallTouch, fullscreen, pausing]) {
+for (const check of [keyboard, gamepad, touches, smallTouch, fullscreen, pausing, mouse]) {
   const begun = performance.now()
   try {
     await check()

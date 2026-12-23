@@ -5,6 +5,7 @@ A browser PSP player for desktop Chrome, built on
 with the PPSSPP project. See the [work plan](PLAN.md).
 
 **Status: P7.** *Lemmings* plays in Chrome at full speed with sound and movies, and saves are kept.
+In its levels you can use the [mouse](docs/p9-pointing.md).
 **[Open the player](https://www.decompile.tools/RipplePPSSPP/)** and pick your own game file.
 It stays on your computer. See the results of [P7](docs/p7-results.md), [P6](docs/p6-results.md), [P5](docs/p5-results.md), [P4](docs/p4-results.md),
 [P3](docs/p3-results.md), [P2](docs/p2-results.md),

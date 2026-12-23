@@ -54,14 +54,15 @@
 #include "GPU/GPUState.h"
 #include "host.h"
 #include "lab.h"
+#include "pointing.h"
 #include "sound.h"
 
-std::atomic<int32_t> g_input[INPUT_COUNT];
+std::atomic<int32_t> g_input[INPUT_COUNT] = { 0, 0, 0, 0, -16, -16 };
 
 namespace {
 
 // Shared with the page, which reads them by position in web/player.js.
-enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, STAT_COUNT = 16 };
+enum Stat { FRAMES, EMULATED_MS, VBLANKS, EMU_LOOPS, RENDER_US, STATE, SOUND_DROPPED, SOUND_UNDERRUNS, SOUND_PEAK, SLOWEST_US, DISC_KB, JIT_BLOCKS, JIT_MS, JIT_LONGEST_US, POINTING, STAT_COUNT = 16 };
 enum State { BOOTING, RUNNING, STOPPED, FAILED };
 
 std::atomic<int32_t> g_stats[STAT_COUNT];
@@ -213,6 +214,7 @@ void RunFrame(Draw::DrawContext *draw, bool paused = false) {
 	g_frameTiming.PostSubmit();
 
 	g_stats[EMU_LOOPS]++;
+	g_stats[POINTING] = Pointing::Available();
 	g_stats[EMULATED_MS] = (int32_t)(CoreTiming::GetGlobalTimeUs() / 1000);
 	g_stats[VBLANKS] = __DisplayGetNumVblanks();
 	g_stats[SOUND_DROPPED] = g_soundDropped.load();

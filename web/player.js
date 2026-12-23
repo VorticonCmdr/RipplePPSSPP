@@ -1,5 +1,6 @@
 import { checkFile } from './check.js'
 import { createControls } from './controls.js'
+import { createPointing } from './pointing.js'
 import { createRecorder } from './recorder.js'
 import { createSaves } from './saves.js'
 
@@ -80,6 +81,7 @@ function readStats() {
     jitBlocks: at(11),
     jitMs: at(12),
     jitLongestUs: at(13),
+    pointing: at(14) !== 0,
     state: states[at(5)] ?? 'unknown',
   }
 }
@@ -137,6 +139,7 @@ function receive({ data }) {
         connectSound()
       }
       controls.attach(input)
+      pointing.attach(new Int32Array(data.buffer, data.input + 16, 4))
       break
     case 'started':
       if (phase !== 'starting') break
@@ -161,6 +164,7 @@ function receive({ data }) {
       break
     }
     case 'capture':
+    case 'memory':
       captures.push(data)
       break
     case 'hash':
@@ -291,7 +295,9 @@ for (const type of ['pointermove', 'pointerdown'])
     const position = `${event.screenX} ${event.screenY}`
     if (type === 'pointermove' && position === pointer) return
     pointer = position
-    wakePointer()
+    // The bar would cover the game's own buttons. The F key leaves full screen.
+    if (pointing.active()) $('player').classList.add('idle')
+    else wakePointer()
   })
 
 const controls = createControls({
@@ -301,6 +307,9 @@ const controls = createControls({
   toggleFullscreen,
   notice,
 })
+
+// In a few games the mouse moves the cursor: see host/pointing.cpp.
+const pointing = createPointing($('screen'), () => phase === 'started' && !Atomics.load(input, 3) && Atomics.load(stats, 14))
 
 const recorder = query.has('record') ? createRecorder($('replay'), () => readStats().emulatedMs / 1000) : null
 // Loading a state would jump back in time, which a replay cannot follow.

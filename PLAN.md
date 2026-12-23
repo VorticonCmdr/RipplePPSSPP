@@ -158,4 +158,5 @@ Confirmed on 2026-12-23.
 - **P5 is done.** See the [results](docs/p5-results.md). No demanding commercial game has been measured yet.
 - **P6 is done.** See the [results](docs/p6-results.md).
 - **P7 is done.** See the [results](docs/p7-results.md). FFmpeg is always included, because it is small.
-- **P8 (phones) is optional**, and P9 has the extras.
+- **P9 has begun:** the mouse works in *Lemmings*. See [how](docs/p9-pointing.md). Rewind and a compatibility list are open.
+- **P8 (phones) is optional.**

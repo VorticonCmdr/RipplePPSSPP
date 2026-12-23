@@ -23,6 +23,7 @@
 #include "headless/Compare.h"
 #include "host.h"
 #include "lab.h"
+#include "pointing.h"
 #include "sound.h"
 
 namespace Lab {
@@ -32,7 +33,10 @@ struct Event {
 	u32 buttons;
 	float x;
 	float y;
-	bool operator!=(const Event &other) const { return buttons != other.buttons || x != other.x || y != other.y; }
+	Pointing::Mouse mouse;
+	bool operator!=(const Event &other) const {
+		return buttons != other.buttons || x != other.x || y != other.y || !(mouse == other.mouse);
+	}
 };
 
 // Times still to come, in rising order.
@@ -49,7 +53,7 @@ static int g_clock;
 static bool g_record;
 static bool g_scripted;
 static std::vector<Event> g_events;
-static Schedule g_captures, g_hashes, g_marks;
+static Schedule g_captures, g_hashes, g_marks, g_memory;
 static double g_slowdownMs;
 
 static std::vector<std::string> Split(const std::string &text, char separator) {
@@ -75,9 +79,13 @@ void Set(const std::string &name, const std::string &value) {
 		g_scripted = true;
 		for (const std::string &item : Split(value, ',')) {
 			const std::vector<std::string> parts = Split(item, ':');
-			if (parts.size() == 4) {
-				g_events.push_back({ atof(parts[0].c_str()), (u32)strtoul(parts[1].c_str(), nullptr, 0),
-					(float)atof(parts[2].c_str()), (float)atof(parts[3].c_str()) });
+			if (parts.size() == 4 || parts.size() == 8) {
+				Event event{ atof(parts[0].c_str()), (u32)strtoul(parts[1].c_str(), nullptr, 0),
+					(float)atof(parts[2].c_str()), (float)atof(parts[3].c_str()) };
+				if (parts.size() == 8) {
+					event.mouse = { (float)atof(parts[4].c_str()), (float)atof(parts[5].c_str()), atoi(parts[6].c_str()), atoi(parts[7].c_str()) };
+				}
+				g_events.push_back(event);
 			}
 		}
 	} else if (name == "captures") {
@@ -86,6 +94,8 @@ void Set(const std::string &name, const std::string &value) {
 		g_hashes.times = Times(value);
 	} else if (name == "marks") {
 		g_marks.times = Times(value);
+	} else if (name == "memory") {
+		g_memory.times = Times(value);
 	} else if (name == "slowdown") {
 		g_slowdownMs = atof(value.c_str()) / 1000.0;
 	}
@@ -123,12 +133,14 @@ static void Input(double elapsed) {
 	} else {
 		const Event now = PageInput<Event>(elapsed);
 		if (g_record && now != event) {
-			MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'input', event: [$0, $1, $2, $3] }); }, now.at, now.buttons, now.x, now.y);
+			MAIN_THREAD_ASYNC_EM_ASM({ Module.onRipple({ type: 'input', event: [$0, $1, $2, $3, $4, $5, $6, $7] }); },
+				now.at, now.buttons, now.x, now.y, now.mouse.x, now.mouse.y, now.mouse.changes, now.mouse.wheel);
 		}
 		event = now;
 	}
-	__CtrlUpdateButtons(event.buttons, ~event.buttons);
-	__CtrlSetAnalogXY(CTRL_STICK_LEFT, event.x, event.y);
+	const Pointing::Controls controls = Pointing::Update(event.mouse, { event.buttons, event.x, event.y }, elapsed);
+	__CtrlUpdateButtons(controls.buttons, ~controls.buttons);
+	__CtrlSetAnalogXY(CTRL_STICK_LEFT, controls.x, controls.y);
 }
 
 // PPSSPP's stencil buffer of the current render target, one byte per pixel, one step after the last
@@ -189,6 +201,13 @@ static void SendHashes() {
 	MAIN_THREAD_EM_ASM({ Module.onRipple({ type: 'hash', text: UTF8ToString($0) }); }, text.c_str());
 }
 
+// The PSP's user memory, from 0x08800000.
+static void SendMemory() {
+	const u32 start = PSP_GetUserMemoryBase();
+	MAIN_THREAD_EM_ASM({ Module.onRipple({ type: 'memory', at: $2, bytes: HEAPU8.slice($0, $0 + $1) }); },
+		Memory::GetPointerUnchecked(start), (int)(PSP_GetUserMemoryEnd() - start), g_memory.Last());
+}
+
 // What the JIT left to the interpreter, most often first.
 static void SendJitReport() {
 	const MIPSComp::WasmJitStats &stats = MIPSComp::g_wasmJitStats;
@@ -221,6 +240,9 @@ bool BeforeFrame() {
 	}
 	if (g_hashes.Due(elapsed)) {
 		SendHashes();
+	}
+	if (g_memory.Due(elapsed)) {
+		SendMemory();
 	}
 	if (g_soundRecording && g_captures.Finished() && g_hashes.Finished()) {
 		delete g_soundRecording;
